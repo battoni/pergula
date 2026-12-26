@@ -14,7 +14,8 @@ make deploy    # tests, lints, copies, restarts the agent, waits for the port
 ```
 
 Never `cp` by hand — `make deploy` runs the checks first, and the agent needs a
-`launchctl kickstart` to pick the new file up.
+`launchctl kickstart` to pick the new file up (`systemctl --user restart` on
+Linux).
 
 ## Layout
 

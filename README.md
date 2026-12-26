@@ -408,11 +408,13 @@ two names; a proxy under another name is refused.
 
 ## Requirements
 
-macOS, Python 3, and Claude Code writing transcripts to `~/.claude/projects`.
+macOS or Linux with systemd, Python 3, and Claude Code writing transcripts to `~/.claude/projects`.
 
 The launch agent runs under `/usr/bin/python3` rather than whatever pyenv happens
 to be shimming, so it survives a version switch it knows nothing about. Its log
-is at `~/Library/Logs/pergula.log`.
+is at `~/Library/Logs/pergula.log`. On Linux it is a systemd user service, with its
+log in `journalctl --user -u pergula.service`. The machine tab has readings on macOS
+only.
 
 ## Licence
 

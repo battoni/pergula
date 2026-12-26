@@ -35,6 +35,11 @@ Notable changes to pergula. Newest first.
 
 ### Fixed
 
+- **Pergula installs and deploys on Linux.** `--install`, `--uninstall`,
+  `--status`, opening the window and `make deploy` only knew launchd and macOS
+  commands. On Linux they now use a systemd user service.
+- With Git older than 2.31, usage was summed under a folder named after a Git
+  option instead of the project.
 - **The awake button works on Linux.** It ran `caffeinate`, which only macOS has,
   and the page hid the error, so choosing the hours did nothing. Linux now uses
   `systemd-inhibit`, and a hold that cannot start says so on the page.

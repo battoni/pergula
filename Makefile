@@ -32,7 +32,8 @@ serve: ## Serve this source in the foreground, on PORT
 
 deploy: check ## Copy the source over the installed copy and restart the agent
 	@cp pergula $(INSTALLED) && chmod +x $(INSTALLED)
-	@launchctl kickstart -k "gui/$$(id -u)/$(AGENT)" 2>/dev/null || true
+	@if [ "$$(uname)" = Linux ]; then systemctl --user restart pergula.service; \
+		else launchctl kickstart -k "gui/$$(id -u)/$(AGENT)" 2>/dev/null || true; fi
 	@until curl -s -o /dev/null http://127.0.0.1:$(PORT)/ 2>/dev/null; do sleep 1; done
 	@echo "  deployed — http://127.0.0.1:$(PORT)"
 
