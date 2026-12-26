@@ -2122,6 +2122,12 @@ class MachineTab(unittest.TestCase):
         """The asking is what makes the server measure every three seconds."""
         self.assertIn("if (!machineVisible()) return;", self.script)
 
+    def test_paused_it_neither_asks_nor_takes_a_late_answer(self):
+        poll = self.script[self.script.index("async function pollMachine"):]
+        poll = poll[:poll.index("await")]
+
+        self.assertLess(poll.index("++machineRun"), poll.index("if (machinePaused) return;"))
+
     def test_the_struct_is_as_long_as_the_kernels(self):
         self.assertEqual(pergula.ctypes.sizeof(pergula.ProcessUsage), 16 + 8 * (47 + 9))
 

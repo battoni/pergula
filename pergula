@@ -4014,7 +4014,14 @@ PAGE = r"""<!doctype html>
   }
   /* ---- machine ---- */
   /* The fifth view, read-only: what is using this Mac, row by row. */
-  #rail .machine-only, #machine { display: none; }
+  #rail .machine-only, #top .machine-only, #machine { display: none; }
+  body.machine #top .machine-only:not([hidden]) { display: block; }
+  #machinePause {
+    flex: none; padding: 4px 14px; background: none; border: 1px solid var(--line); border-radius: 8px;
+    color: var(--body); font: inherit; font-size: 12px; cursor: pointer;
+  }
+  #machinePause:hover { color: var(--heading); border-color: var(--subtle); }
+  #machinePause.on { background: var(--accent-soft); border-color: var(--accent); color: var(--heading); }
   body.machine #rail .sessions-only, body.machine #tree, body.machine #favourites { display: none; }
   body.machine #rail .machine-only { display: block; }
   body.machine #scroller, body.machine #library { display: none; }
@@ -4259,6 +4266,8 @@ PAGE = r"""<!doctype html>
       <button class="iconbtn usage-only" id="usageNext" type="button" data-i18n-aria="following">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>
       </button>
+
+      <button class="machine-only" id="machinePause" type="button" aria-pressed="false" hidden></button>
 
       <button class="iconbtn" id="copySid" type="button" data-i18n-aria="copyIdLabel">
         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -4513,6 +4522,8 @@ const STRINGS = {
     machineSum: 'a memória inclui a comprimida, então as linhas podem somar mais que a memória do Mac',
     machineLoose: '{p} da cpu foi do kernel e de processos que terminaram entre duas leituras',
     machineRead: 'lido às {t}', machineReading: 'medindo…', machineFailed: 'não foi possível ler a máquina',
+    machinePause: 'pausar', machineResume: 'retomar', machineFrozen: 'pausado · leitura das {t}',
+    machinePauseHint: 'congelar esta leitura', machineResumeHint: 'voltar a medir',
     machineUnsupported: 'as medições só existem no macOS', gaugeHint: 'memória com {p} · abrir a máquina',
     tabWork: 'trabalho',
     filterWork: 'filtrar trabalho…', filterWorkLabel: 'filtrar trabalho',
@@ -4642,6 +4653,8 @@ const STRINGS = {
     machineSum: 'memory includes what is compressed, so the rows can add up to more than the Mac has',
     machineLoose: '{p} of the cpu went to the kernel and to processes that ended between readings',
     machineRead: 'read at {t}', machineReading: 'measuring…', machineFailed: 'could not read the machine',
+    machinePause: 'pause', machineResume: 'resume', machineFrozen: 'paused · reading from {t}',
+    machinePauseHint: 'hold this reading', machineResumeHint: 'go back to live readings',
     machineUnsupported: 'the readings only exist on macOS', gaugeHint: 'memory {p} · open the machine tab',
     tabWork: 'work',
     filterWork: 'filter work…', filterWorkLabel: 'filter work',
@@ -6905,6 +6918,7 @@ const machinePane = document.getElementById('machine');
 const machineSide = document.getElementById('machineSide');
 const tabMachine = document.getElementById('tabMachine');
 const gauge = document.getElementById('gauge');
+const machinePause = document.getElementById('machinePause');
 
 const GIGABYTE = 1073741824;
 const MACHINE_KINDS = ['session', 'app', 'service', 'left', 'system'];
@@ -6925,6 +6939,7 @@ let machineTimer = null;
 let machineRun = 0;
 let machineBoxes = null;
 let machineSmall = false;
+let machinePaused = false;
 let machineTotals = null;
 const machineOpen = new Set();
 
@@ -6995,6 +7010,7 @@ function machineVisible() {
 async function pollMachine() {
   const run = ++machineRun;
   clearTimeout(machineTimer);
+  if (machinePaused) return;
   if (!machineVisible()) return;
 
   try {
@@ -7035,7 +7051,7 @@ function machineGroups() {
 
   // A row must not slide away from under the pointer: while it is over the
   // list the figures move and the order holds.
-  const pointing = machineBoxes && machineBoxes.rows.matches(':hover');
+  const pointing = !machinePaused && machineBoxes && machineBoxes.rows.matches(':hover');
   if (pointing) {
     const place = (group) => {
       const index = machineOrder.indexOf(group.key);
@@ -7062,6 +7078,11 @@ function machineButton(label, on, act, key) {
 function drawMachineTop() {
   titleEl.textContent = t('tabMachine');
   titleEl.title = '';
+  machinePause.hidden = !(machineData && machineData.ready);
+  machinePause.textContent = machinePaused ? t('machineResume') : t('machinePause');
+  machinePause.title = machinePaused ? t('machineResumeHint') : t('machinePauseHint');
+  machinePause.classList.toggle('on', machinePaused);
+  machinePause.setAttribute('aria-pressed', String(machinePaused));
   if (machineFailed) {
     metaEl.textContent = t('machineFailed');
     return;
@@ -7069,6 +7090,7 @@ function drawMachineTop() {
 
   const ready = machineData && machineData.ready;
   metaEl.textContent = ready ? t('machineRead', { t: clockLabel(machineData.at) }) : t('machineReading');
+  if (machinePaused) metaEl.textContent = t('machineFrozen', { t: clockLabel(machineData.at) });
 }
 
 function drawMachineSide() {
@@ -7204,7 +7226,7 @@ function drawMachineChart() {
   const width = Math.max(260, box.clientWidth);
   const place = { left: 38, right: width - 8, top: 10, bottom: 140 };
   const ceiling = metricCeiling();
-  const end = Date.now() / 1000;
+  const end = machinePaused ? machineData.at : Date.now() / 1000;
   const first = machinePoints.length ? machinePoints[0].at : end;
   const start = Math.max(end - 86400, Math.min(first, end - 3600));
   place.x = (at) => place.left + (at - start) / (end - start) * (place.right - place.left);
@@ -7473,6 +7495,16 @@ async function pollGauge() {
   paintGauge();
 }
 
+// Paused, the page keeps the reading it has: sorting, filtering and opening
+// rows work on it, and an answer already on its way is dropped by the new run.
+// The sidebar line goes on, so what happens meanwhile still shows.
+function togglePause() {
+  machinePaused = !machinePaused;
+  drawMachineTop();
+  pollMachine();
+}
+
+machinePause.addEventListener('click', togglePause);
 tabMachine.addEventListener('click', () => setView('machine'));
 gauge.addEventListener('click', () => setView('machine'));
 

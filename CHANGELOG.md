@@ -13,7 +13,8 @@ Notable changes to pergula. Newest first.
   that started it is listed as left behind, under that session's name. The last
   24 hours are kept at one point a minute in `~/.claude/pergula-machine.json`,
   and pointing at a minute names what was heaviest then. The sidebar footer
-  carries `cpu · ram · swap` on every tab. Read-only for now.
+  carries `cpu · ram · swap` on every tab. `pause` holds the reading so it can
+  be sorted, filtered and opened without moving. Read-only for now.
 
 - **The awake button sees what Claude sessions left running.** On 14/11/2026
   an away run started a bare `caffeinate -dims` and the Mac stayed awake for 51

@@ -188,8 +188,8 @@ you removed by hand simply stops appearing.
 Running several agents at once works when each has its own checkout. Some
 projects give every piece of work a git worktree under `.claude/worktrees/`, with
 its own branch, its own local sites and its own database copy, so no session
-switches branches under another. The **work** tab, the last in the rail, is where
-those worktrees are seen together.
+switches branches under another. The **work** tab is where those worktrees are
+seen together.
 
 <img src="docs/work.svg" alt="The work tab lists the worktrees of two repositories: one card turns from active to merged, waiting for the sweep, and a click copies its wt-down command, while another left behind says why wt-down would refuse it" width="760">
 
@@ -223,23 +223,56 @@ left out when the session's title already names the worktree.
 
 ## Machine
 
-What is using the Mac, in the terms you work in: one row per Claude session,
-app and service, with CPU in cores, memory, and power in watts. A row opens to
-its processes. The line in the sidebar footer keeps the totals in sight from
-every tab.
+Several agents at once can bring a Mac to its knees, and Activity Monitor only
+shows forty processes called `node`. The **machine** tab says whose they are:
+one row per Claude session, app and service, with its memory, CPU and power.
 
-- **A session's row is everything it started**, however deep: tests, dev
-  servers, headless browsers.
-- **Left behind** is what kept running after its session ended. pergula has to
-  have seen the two together, so what was orphaned before it started is listed
-  as a service or under the system.
-- **The last 24 hours** are kept at one point a minute, in
-  `~/.claude/pergula-machine.json`. Point at a minute to see what was heaviest.
+![The machine tab: a session running end-to-end tests at the top, a server left behind by another, and the last 24 hours of memory](docs/machine.png)
 
-It reads every 30 seconds, and every 3 while the tab is open. No sudo: a
-process of another user shows its CPU and its memory without the compressed
-part, and no watts. macOS has no simple swap figure per process, so swap is for
-the whole Mac. Power for the whole Mac needs one with a battery.
+**Finding what is slowing the Mac down**
+
+1. Look at the line at the bottom of the sidebar, `cpu · ram · swap`. It is there
+   on every tab, and changes colour when macOS reports memory pressure. A click
+   opens the machine tab.
+2. Sort by **memory**, **cpu** or **power**. `2.7 cores · 270%` means the row keeps
+   almost three cores busy.
+3. Click a row to see its processes, and how long each has been running.
+4. Press **pause** when the list moves too much to read. Sorting, filtering and
+   opening rows go on working over the held reading, until **resume**.
+5. Point at the chart to see what was heaviest at any minute of the last 24
+   hours.
+
+**What the rows are**
+
+| | |
+| --- | --- |
+| session | a Claude session and everything it started, however deep: tests, dev servers, headless browsers |
+| app | an application and its helpers |
+| service | what launchd keeps running, and the usual databases and web servers |
+| left behind | what kept running after the session that started it ended |
+| system | everything else |
+
+The sidebar narrows the list to one of them, and the filter matches projects,
+session titles and process names. Small idle rows are folded at the end.
+
+**What to know about the numbers**
+
+- The tab only reads. It does not stop or slow down anything.
+- Memory includes what macOS has compressed, so the rows can add up to more than
+  the Mac has.
+- The rows add up to less CPU than the total: the kernel, and processes that
+  start and end between two readings, belong to none. The line under the list
+  says how much that was.
+- Swap is for the whole Mac; macOS has no simple figure per process. Power for
+  the whole Mac needs one with a battery.
+- It never asks for sudo, so a process of another user shows no power, and its
+  memory without the compressed part.
+- pergula knows a process was left behind only if it saw it under its session.
+  What was orphaned before pergula started is listed as a service or the system.
+
+It reads every 30 seconds, about half a percent of one core on an M1, and every 3
+seconds while the tab is open and not paused. The history is one point a minute
+in `~/.claude/pergula-machine.json`, dropped after a day.
 
 ## Keeping the Mac awake
 
@@ -330,9 +363,13 @@ It never writes a byte back to a transcript, and never sends one anywhere. It
 reads them.
 
 The only things it writes are yours: project nicknames, the snippet library, the
-caffeinate deadline and the usage summary, all plain files under `~/.claude/`,
-all readable, editable and deletable without this program. To see which
-repository a project folder belongs to it runs `git rev-parse`, which reads.
+caffeinate deadline, the usage summary and a day of machine readings, all plain
+files under `~/.claude/`, all readable, editable and deletable without this program. To see which
+repository a project folder belongs to it runs `git rev-parse`, which reads. The
+machine tab asks macOS, through the kernel and `ps`, `vm_stat`, `ioreg` and
+`launchctl list`, which read too. Of a
+command line it keeps the program, the script it runs and the port, never the
+other arguments, which can hold a password.
 
 Nothing leaves the machine — no account, no sync, no telemetry. The one network
 call is the **work** tab's: it asks GitHub, through your own `gh`, which pull
