@@ -2,7 +2,8 @@
 
 A local, dependency-free web reader for Claude Code transcripts.
 
-**[Try it in the browser →](https://battoni.github.io/pergula/)** — the real interface over made-up sessions, every shortcut working.
+**[Try it in the browser →](https://battoni.github.io/pergula/)** — a working copy of the interface over made-up
+sessions and processes: the shortcuts, and the machine tab with its stop buttons.
 
 ## The problem
 
@@ -16,7 +17,7 @@ pergula serves the same transcripts as a plain web page on `127.0.0.1`, where
 text selects the way text is supposed to select and every code block has a copy
 button.
 
-![Reading a session in pergula](docs/reading.png)
+![Reading a session in pergula: the sessions grouped by project on the left, and an answer with a list and a table on the right](docs/reading.png)
 
 ## Install
 
@@ -75,7 +76,7 @@ remembered per project.
 Every code block has a copy button, and each message has `copy all`. Both appear
 on hover, so they are never in the way of reading.
 
-![The copy button on a code block](docs/copying.png)
+![The copy button on a code block, and copy all above the message](docs/copying.png)
 
 ### Focus on one project
 
@@ -229,7 +230,7 @@ Several agents at once can bring a Mac to its knees, and Activity Monitor only
 shows forty processes called `node`. The **machine** tab says whose they are:
 one row per Claude session, app and service, with its memory, CPU and power.
 
-![The machine tab: a session running end-to-end tests at the top, a server left behind by another, and the last 24 hours of memory](docs/machine.png)
+![The machine tab: a session running end-to-end tests at the top with a stop button on each process, a server left behind by another session waiting for the second click, and the last 24 hours of memory](docs/machine.png)
 
 **Finding what is slowing the Mac down**
 

@@ -50,7 +50,7 @@
     @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
     @keyframes r1 { 0%, 6% { opacity: 0; transform: scale(.2); } 6.5% { opacity: .55; transform: scale(.4); } 11%, 100% { opacity: 0; transform: scale(1.6); } }
     @keyframes r2 { 0%, 55.8% { opacity: 0; transform: scale(.2); } 56.3% { opacity: .55; transform: scale(.4); } 61%, 100% { opacity: 0; transform: scale(1.6); } }
-    @keyframes cur { 0%, 2% { opacity: 0; transform: translate(520px, 190px); } 4% { opacity: 1; transform: translate(520px, 190px); } 6% { transform: translate(200px, 94px); } 6.5% { transform: translate(200px, 94px) scale(.9); } 7.2% { opacity: 1; transform: translate(200px, 94px); } 13% { opacity: 1; transform: translate(430px, 250px); } 16%, 48% { opacity: 0; transform: translate(430px, 250px); } 49% { opacity: 0; transform: translate(560px, 330px); } 51% { opacity: 1; transform: translate(560px, 330px); } 55.5% { opacity: 1; transform: translate(672px, 303px); } 56.3% { transform: translate(672px, 303px) scale(.9); } 57.5% { opacity: 1; transform: translate(672px, 303px); } 62%, 100% { opacity: 0; transform: translate(690px, 330px); } }
+    @keyframes cur { 0%, 2% { opacity: 0; transform: translate(520px, 190px); } 4% { opacity: 1; transform: translate(520px, 190px); } 6% { transform: translate(158.5px, 94px); } 6.5% { transform: translate(158.5px, 94px) scale(.9); } 7.2% { opacity: 1; transform: translate(158.5px, 94px); } 13% { opacity: 1; transform: translate(430px, 250px); } 16%, 48% { opacity: 0; transform: translate(430px, 250px); } 49% { opacity: 0; transform: translate(560px, 330px); } 51% { opacity: 1; transform: translate(560px, 330px); } 55.5% { opacity: 1; transform: translate(672px, 303px); } 56.3% { transform: translate(672px, 303px) scale(.9); } 57.5% { opacity: 1; transform: translate(672px, 303px); } 62%, 100% { opacity: 0; transform: translate(690px, 330px); } }
   </style>
 
   <defs>
@@ -67,12 +67,10 @@
     <rect x="0" y="29" width="240" height="431" fill="#191614"/>
     <line x1="240.5" y1="29" x2="240.5" y2="460" stroke="#322c28"/>
     <g transform="translate(20 46) scale(.05)" fill="#c0e021"><path d="M32 32 L480 32 L480 128 L32 128 Z"/><path d="M32 192 L288 192 L352 288 L32 288 Z"/><path d="M288 352 L480 352 L480 448 L352 448 Z"/></g><text x="50" y="65" font-size="19" fill="#c0e021" font-weight="600">pergula</text>
-    <rect x="14.50" y="80.5" width="49" height="24" rx="7" fill="none" stroke="#322c28"/><text x="39.00" y="96" font-size="10" fill="#9b8f84" text-anchor="middle">sessions</text>
-<rect x="68.83" y="80.5" width="49" height="24" rx="7" fill="none" stroke="#322c28"/><text x="93.33" y="96" font-size="10" fill="#9b8f84" text-anchor="middle">library</text>
-<rect x="123.16" y="80.5" width="49" height="24" rx="7" fill="none" stroke="#322c28"/><text x="147.66" y="96" font-size="10" fill="#9b8f84" text-anchor="middle">usage</text>
-<rect x="177.49" y="80.5" width="49" height="24" rx="7" fill="none" stroke="#322c28"/><text x="201.99" y="96" font-size="10" fill="#9b8f84" text-anchor="middle">work</text>
-<g class="tab-s"><rect x="14.50" y="80.5" width="49" height="24" rx="7" fill="#2a3210" stroke="#c0e021"/><text x="39.00" y="96" font-size="10" fill="#f2ece4" text-anchor="middle">sessions</text></g>
-<g class="tab-w"><rect x="177.49" y="80.5" width="49" height="24" rx="7" fill="#2a3210" stroke="#c0e021"/><text x="201.99" y="96" font-size="10" fill="#f2ece4" text-anchor="middle">work</text></g>
+    <rect x="16.5" y="80.5" width="47" height="24" rx="7" fill="none" stroke="#322c28"/><text x="40" y="95.825" font-size="9.5" fill="#9b8f84" text-anchor="middle">sessions</text><rect x="66.5" y="80.5" width="38" height="24" rx="7" fill="none" stroke="#322c28"/><text x="85.5" y="95.825" font-size="9.5" fill="#9b8f84" text-anchor="middle">library</text><rect x="107.5" y="80.5" width="35" height="24" rx="7" fill="none" stroke="#322c28"/><text x="125" y="95.825" font-size="9.5" fill="#9b8f84" text-anchor="middle">usage</text><rect x="145.5" y="80.5" width="30" height="24" rx="7" fill="none" stroke="#322c28"/><text x="160.5" y="95.825" font-size="9.5" fill="#9b8f84" text-anchor="middle">work</text><rect x="178.5" y="80.5" width="45" height="24" rx="7" fill="none" stroke="#322c28"/><text x="201" y="95.825" font-size="9.5" fill="#9b8f84" text-anchor="middle">machine</text>
+    <g class="tab-s"><rect x="16.5" y="80.5" width="47" height="24" rx="7" fill="#2a3210" stroke="#c0e021"/><text x="40" y="95.825" font-size="9.5" fill="#f2ece4" text-anchor="middle">sessions</text></g>
+    <g class="tab-w"><rect x="145.5" y="80.5" width="30" height="24" rx="7" fill="#2a3210" stroke="#c0e021"/><text x="160.5" y="95.825" font-size="9.5" fill="#f2ece4" text-anchor="middle">work</text></g>
+    <line x1="0" y1="384.5" x2="240" y2="384.5" stroke="#322c28"/><rect x="16.5" y="390.5" width="207" height="20" rx="7" fill="none" stroke="#322c28"/><text x="120" y="403.72" font-size="9.2" fill="#9b8f84" text-anchor="middle" class="mono">cpu 23% · ram 9.6 GB · swap 0.4 GB</text><rect x="16.5" y="412.5" width="207" height="20" rx="7" fill="none" stroke="#322c28"/><text x="120" y="426.175" font-size="10.5" fill="#9b8f84" text-anchor="middle">keep awake</text><rect x="16.5" y="434.5" width="102" height="20" rx="7" fill="none" stroke="#322c28"/><text x="67.5" y="448.175" font-size="10.5" fill="#9b8f84" text-anchor="middle">português</text><rect x="121.5" y="434.5" width="102" height="20" rx="7" fill="#2a3210" stroke="#c0e021"/><text x="172.5" y="448.175" font-size="10.5" fill="#f2ece4" text-anchor="middle">english</text>
 
     <g class="pane">
     <rect x="16.5" y="112.5" width="207" height="30" rx="8" fill="#12100e" stroke="#322c28"/>
@@ -112,7 +110,7 @@
 <circle class="dotA" cx="275" cy="194" r="4" fill="#6fa8d6"/><circle class="dotM" cx="275" cy="194" r="4" fill="#85b06b"/>
 <text x="288" y="199" font-size="14" fill="#f2ece4" font-weight="600">atlas-12</text>
 <text x="364" y="198.5" font-size="12.5" fill="#ddd5cb">Paginate the search endpoint</text>
-<g class="chipA"><rect x="678.5" y="184.5" width="52" height="19" rx="9.5" fill="none" stroke="#6fa8d6"/><text x="704.0" y="198" font-size="11" fill="#6fa8d6" text-anchor="middle">active</text></g><g class="chipM"><rect x="582.5" y="184.5" width="148" height="19" rx="9.5" fill="none" stroke="#85b06b"/><text x="656.0" y="198" font-size="11" fill="#85b06b" text-anchor="middle">merged · waiting sweep</text></g>
+<g class="chipA"><rect x="616.5" y="184.5" width="52" height="19" rx="9.5" fill="none" stroke="#6fa8d6"/><text x="642.5" y="198" font-size="11" fill="#6fa8d6" text-anchor="middle">active</text><rect x="674.5" y="184.5" width="56" height="19" rx="7" fill="#232020" stroke="#322c28"/><text x="702.5" y="198" font-size="11" fill="#9b8f84" text-anchor="middle">resume</text></g><g class="chipM"><rect x="582.5" y="184.5" width="148" height="19" rx="9.5" fill="none" stroke="#85b06b"/><text x="656.0" y="198" font-size="11" fill="#85b06b" text-anchor="middle">merged · waiting sweep</text></g>
 <text x="271" y="224" font-size="12.5" fill="#ddd5cb">stage: building</text>
 <text x="376" y="224" font-size="11.5" fill="#9b8f84" class="mono">feature/atlas-12</text>
 <g class="aheadA"><text x="502" y="224" font-size="12.5" fill="#6f665e">3 ahead origin/main</text></g><g class="aheadM"><text x="502" y="224" font-size="12.5" fill="#6f665e">0 ahead origin/main</text></g>
@@ -158,7 +156,7 @@
     <text x="262" y="72" font-size="10.5" fill="#6f665e">2 worktrees  ·  2 environments up  ·  1 left behind</text>
     </g>
 
-    <circle class="ripple r1" cx="202" cy="94" r="20" fill="#c0e021"/>
+    <circle class="ripple r1" cx="160.5" cy="94" r="20" fill="#c0e021"/>
     <circle class="ripple r2" cx="677" cy="307" r="20" fill="#c0e021"/>
     <g class="cursor"><path d="M0 0 L0 17 L4.5 13 L7.5 20 L10.5 18.8 L7.6 12 L13 12 Z" fill="#f2ece4" stroke="#14120f" stroke-width="1.2" stroke-linejoin="round"/></g>
   </g>

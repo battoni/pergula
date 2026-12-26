@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pergula</title>
-<meta name="description" content="Read your Claude Code transcripts as a web page on 127.0.0.1. One Python file, standard library only, no network request of any kind.">
+<meta name="description" content="Read your Claude Code transcripts as a web page on 127.0.0.1. One Python file, standard library only, and a page that loads nothing from the network.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20512%20512%22%3E%3Cg%20fill%3D%22%23c0e021%22%3E%3Cpath%20d%3D%22M32%2032%20L480%2032%20L480%20128%20L32%20128%20Z%22%2F%3E%3Cpath%20d%3D%22M32%20192%20L288%20192%20L352%20288%20L32%20288%20Z%22%2F%3E%3Cpath%20d%3D%22M288%20352%20L480%20352%20L480%20448%20L352%20448%20Z%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E">
 <style>
   /* The same tokens as the :root block in pergula. That file is the source of truth. */
@@ -21,7 +21,9 @@
     --accent: #c0e021;
     --accent-soft: #2a3210;
     --code: #12100e;
+    --danger: #e06c62;
     --state-working: #6fa8d6;
+    --state-waiting: #a98bd6;
     --state-needs-you: #f0a03c;
     --state-ready: #85b06b;
     --state-error: #e06c62;
@@ -119,6 +121,14 @@
   .rail .top { padding: 14px 14px 6px; }
   .rail .mini { display: flex; align-items: center; gap: 8px; color: var(--accent); font-weight: 650; font-size: 18px; margin: 0 0 12px 4px; }
   .rail .mini svg { width: 20px; height: 19px; fill: currentColor; }
+  .tabs { display: flex; gap: 3px; margin-bottom: 8px; }
+  .tabs button {
+    flex: 1 1 auto; padding: 4px 3px; white-space: nowrap; cursor: pointer;
+    background: none; border: 1px solid var(--line); border-radius: 8px;
+    color: var(--muted); font: inherit; font-size: 11px;
+  }
+  .tabs button:hover { color: var(--heading); }
+  .tabs button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--heading); }
   .rail input {
     width: 100%; padding: 6px 10px;
     background: var(--code); color: var(--body); border: 1px solid var(--line); border-radius: 9px;
@@ -142,32 +152,33 @@
   }
   .proj h4 span { color: var(--subtle); font-weight: 400; }
   .row {
-    position: relative; display: flex; align-items: center; gap: 9px; width: 100%;
-    padding: 3px 8px 3px 10px; border: 0; border-radius: 6px; background: none;
-    color: var(--body); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer;
+    display: flex; align-items: center; gap: 8px; width: 100%;
+    margin: 1px 0; padding: 4px 8px 4px 14px; border: 0; border-radius: 8px; background: none;
+    color: var(--muted); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer;
   }
-  .row:hover { background: var(--panel-soft); }
-  .row.on { background: var(--panel-soft); color: var(--heading); }
-  .row.on::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2.5px; background: var(--accent); border-radius: 2px; }
-  .row .light { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--subtle); }
-  .row .light.working { background: var(--state-working); }
-  .row .light.ready { background: var(--state-ready); }
-  .row .light.needs { background: var(--state-needs-you); }
-  .row .light.error { background: var(--state-error); }
+  .row:hover { background: var(--panel); color: var(--body); }
+  .row.on { background: var(--accent-soft); color: var(--heading); }
+  .row .num {
+    flex: none; min-width: 15px; padding: 2px 0; border: 1px solid var(--line); border-radius: 4px;
+    color: var(--subtle); font: 10px/1 var(--mono); text-align: center;
+  }
+  .row.on .num, .demo.mod .row .num { color: var(--accent); border-color: var(--accent); }
+  .row .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--subtle); }
   .row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row .when { flex: none; color: var(--subtle); font-size: 10.5px; }
-  .row .when.needs { color: var(--state-needs-you); font-weight: 600; }
-  .row .when.error { color: var(--state-error); font-weight: 600; }
-  .row .num {
-    flex: none; display: none; min-width: 16px; padding: 0 4px; border-radius: 4px;
-    background: var(--line); color: var(--heading); font-size: 10px; text-align: center;
-  }
-  .demo.mod .row .num { display: inline-block; }
+  .row .when.live { color: var(--accent); }
+  .row .when .light { color: var(--state-ready); }
+  .row .when.working .light { color: var(--state-working); }
+  .row .when.waiting, .row .when.waiting .light { color: var(--state-waiting); }
+  .row .when.needs, .row .when.needs .light { color: var(--state-needs-you); font-weight: 600; }
+  .row .when.error, .row .when.error .light { color: var(--state-error); font-weight: 600; }
   .foot { padding: 10px 14px 12px; border-top: 1px solid var(--line); }
   .foot button {
     width: 100%; padding: 5px 0; border-radius: 8px; cursor: pointer;
     background: none; border: 1px solid var(--line); color: var(--muted); font: inherit; font-size: 12px;
   }
+  .foot #gauge { display: block; margin-bottom: 6px; padding-inline: 0; font: 10px/1.8 var(--mono); white-space: nowrap; }
+  .foot #gauge.alert { border-color: var(--state-needs-you); color: var(--state-needs-you); }
   .foot button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--heading); }
   .foot .hours { display: flex; gap: 5px; margin-top: 6px; }
   .foot .hours[hidden] { display: none; }
@@ -193,7 +204,7 @@
     padding: 5px 9px; width: max-content; max-width: 280px;
     background: var(--panel); color: var(--body); border: 1px solid var(--line); border-radius: 7px; font-size: 11.5px;
   }
-  .icon:hover .tip, .icon:focus-visible .tip { opacity: 1; }
+  .icon:hover .tip, .icon:focus-visible .tip, .icon.done .tip { opacity: 1; }
   .feed { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 22px 30px; }
   .msg { margin: 0 0 18px; max-width: 640px; }
   .msg .who { font-size: 10.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; margin-bottom: 5px; }
@@ -206,21 +217,88 @@
 
   .palette { position: absolute; inset: 30px 0 0; z-index: 6; display: none; align-items: flex-start; justify-content: center; padding-top: 70px; background: rgba(0, 0, 0, .45); }
   .palette.on { display: flex; }
-  .palette .sheet { width: min(440px, 90%); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }
+  .palette .sheet { width: min(560px, 90%); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }
   .palette input { width: 100%; padding: 13px 16px; background: none; border: 0; border-bottom: 1px solid var(--line); color: var(--heading); font: inherit; font-size: 14px; }
   .palette input:focus { outline: none; }
   .palette .hits { padding: 6px; }
-  .palette .hit { display: flex; justify-content: space-between; gap: 10px; padding: 7px 10px; border-radius: 7px; cursor: pointer; font-size: 13px; }
-  .palette .hit span { color: var(--subtle); font-size: 11.5px; }
+  .palette .hit { display: flex; align-items: baseline; gap: 9px; padding: 7px 10px; border-radius: 7px; cursor: pointer; font-size: 13px; white-space: nowrap; overflow: hidden; }
+  .palette .hit .group { flex: none; color: var(--subtle); font-size: 11px; }
+  .palette .hit .peek { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--subtle); font-size: 11.5px; }
   .palette .hit.on { background: var(--accent-soft); color: var(--heading); }
+  .palette .hit.done { color: var(--accent); }
   .palette .none { padding: 10px; color: var(--subtle); font-size: 13px; }
   .toast {
-    position: absolute; top: 44px; right: 16px; z-index: 8;
-    padding: 6px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
-    background: var(--accent-soft); border: 1px solid var(--accent); color: var(--heading);
-    opacity: 0; transform: translateY(-6px); transition: opacity .15s, transform .15s; pointer-events: none;
+    position: absolute; left: 50%; bottom: 22px; z-index: 8; transform: translateX(-50%);
+    max-width: calc(100% - 28px); width: max-content; padding: 9px 16px; border-radius: 10px; font-size: 12.5px;
+    background: var(--panel); border: 1px solid var(--state-needs-you); color: var(--heading);
+    opacity: 0; transition: opacity .15s; pointer-events: none;
   }
-  .toast.on { opacity: 1; transform: translateY(0); }
+  .toast.on { opacity: 1; }
+
+  /* The machine tab. Every process in it is made up, and stopping one stops nothing. */
+  .demo [hidden] { display: none; }
+  .side { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px; }
+  .side button {
+    display: flex; justify-content: space-between; width: 100%; padding: 5px 9px;
+    background: none; border: 1px solid transparent; border-radius: 8px; cursor: pointer;
+    color: var(--muted); font: inherit; font-size: 12.5px; text-align: left;
+  }
+  .side button:hover { color: var(--heading); }
+  .side button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--heading); }
+  .side button span { color: var(--subtle); font-size: 11px; }
+  .pick button {
+    padding: 3px 11px; background: none; border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
+    color: var(--muted); font: inherit; font-size: 11.5px;
+  }
+  .pick button:hover { color: var(--heading); }
+  .pick button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--heading); }
+  .machine { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 60px; }
+  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .tile { padding: 10px 13px; background: var(--panel); border: 1px solid var(--line); border-radius: 11px; font-size: 12px; color: var(--muted); }
+  .tile b { display: block; color: var(--heading); font-size: 17px; line-height: 1.4; font-variant-numeric: tabular-nums; }
+  .mhead { display: flex; align-items: center; justify-content: space-between; margin: 14px 0 9px; color: var(--muted); font-size: 12.5px; }
+  .mhead .pick { display: flex; gap: 4px; }
+  .mrows { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .mrows .none { margin: 0; padding: 18px 14px; color: var(--subtle); font-size: 12.5px; }
+  .mgroup + .mgroup { border-top: 1px solid var(--line); }
+  .mrow {
+    display: grid; grid-template-columns: minmax(0, 1fr) 64px 124px 78px; align-items: center; gap: 10px;
+    width: 100%; padding: 8px 14px; background: none; border: 0; cursor: pointer;
+    color: var(--body); font: inherit; font-size: 13px; text-align: left;
+  }
+  .mrow:hover { background: var(--panel-soft); }
+  .mrow:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .mrow .fig, .mline .fig { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .mrow .who-row { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; }
+  .mrow .who-row b { color: var(--heading); font-weight: 600; }
+  .mrow .about small { display: block; color: var(--muted); font-size: 12px; }
+  .mrow .share { display: block; height: 3px; max-width: 200px; margin-top: 5px; background: var(--code); border-radius: 2px; }
+  .mrow .share i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
+  .kind { padding: 0 8px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .kind.working { color: var(--state-working); border-color: var(--state-working); }
+  .kind.waiting { color: var(--state-waiting); border-color: var(--state-waiting); }
+  .kind.ready { color: var(--state-ready); border-color: var(--state-ready); }
+  .kind.needs { color: var(--state-needs-you); border-color: var(--state-needs-you); }
+  .kind.high { color: var(--danger); border-color: var(--danger); }
+  .mlines { padding: 6px 14px 9px 26px; background: var(--code); }
+  .mline {
+    display: grid; grid-template-columns: minmax(0, 1fr) 62px 48px 54px 158px; align-items: center; gap: 10px;
+    min-height: 28px; color: var(--muted); font-size: 12px;
+  }
+  .mline code { color: var(--body); font-size: 11.5px; overflow-wrap: anywhere; }
+  .mline .act, .mservice { display: flex; align-items: center; justify-content: flex-end; gap: 8px; white-space: nowrap; }
+  .mline .act .still { color: var(--state-needs-you); }
+  .mservice { flex-wrap: wrap; padding-top: 4px; color: var(--muted); font-size: 12px; }
+  .mservice span { flex: 1 1 200px; white-space: normal; }
+  .mstop {
+    padding: 2px 10px; background: none; border: 1px solid var(--line); border-radius: 7px; cursor: pointer;
+    color: var(--body); font: inherit; font-size: 11.5px;
+  }
+  .mstop:hover { border-color: var(--danger); color: var(--heading); }
+  .mstop.armed { border-color: var(--danger); color: var(--danger); font-weight: 600; }
+  .mstop:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .ptop:has(.swatch[hidden]) .meta { padding-left: 0; }
+  .elsewhere { padding: 70px 20px; color: var(--subtle); font-size: 13px; text-align: center; }
   .keys { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 12px 0 0; padding: 0; list-style: none; color: var(--muted); font-size: 13.5px; }
 
   /* ---- features ---- */
@@ -235,7 +313,7 @@
 
   section.not { padding-block: 40px; border-top: 1px solid var(--line); }
   section.not h2 { margin: 0 0 18px; color: var(--heading); font-size: 22px; }
-  .not ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+  .not ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
   .not li { padding: 14px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; color: var(--muted); font-size: 14.5px; }
   .not li b { display: block; color: var(--heading); margin-bottom: 4px; }
 
@@ -243,10 +321,21 @@
 
   @media (max-width: 760px) {
     header.hero { padding-block-start: 44px; }
-    .demo { height: 520px; }
-    .demo .body { grid-template-columns: minmax(0, 1fr); grid-template-rows: 200px minmax(0, 1fr); }
+    .demo { height: 640px; }
+    .demo .body { grid-template-columns: minmax(0, 1fr); grid-template-rows: 250px minmax(0, 1fr); }
     .demo .rail { border-right: 0; border-bottom: 1px solid var(--line); }
-    .demo .rail .mini, .demo .foot { display: none; }
+    .demo .rail .mini, .demo #awake, .demo #hours { display: none; }
+    .demo .foot { padding-block: 7px; }
+    .demo .foot #gauge { margin-bottom: 0; }
+    .machine { padding: 12px 12px 60px; }
+    .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .mrow { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .mrow .about { grid-column: 1 / -1; }
+    .mrow .fig:nth-child(2) { text-align: left; }
+    .mline { grid-template-columns: minmax(0, 1fr) 52px auto; }
+    .mlines { padding-left: 14px; }
+    .mline .share-of, .mline .watts { display: none; }
+    .mline .act { min-width: 92px; flex-wrap: wrap; }
     .feature, .feature:nth-child(even) { grid-template-columns: minmax(0, 1fr); gap: 18px; }
     .feature:nth-child(even) .copy { order: 0; }
   }
@@ -279,7 +368,7 @@
   <ul class="claims">
     <li>one Python file</li>
     <li>standard library only</li>
-    <li>no network request of any kind</li>
+    <li>the page loads nothing from the network</li>
     <li>never writes to a transcript</li>
   </ul>
 </header>
@@ -287,10 +376,10 @@
 <section class="try wrap" aria-labelledby="tryTitle">
   <div class="try-head">
     <h2 id="tryTitle">Try it here</h2>
-    <p>Made-up sessions, the real interface. Click inside, then use the keys below.</p>
+    <p>Made-up sessions and processes. Click inside, then use the keys below, or open the machine tab.</p>
   </div>
 
-  <div class="demo" id="demo" tabindex="0" aria-label="A working copy of pergula with made-up sessions">
+  <div class="demo" id="demo" tabindex="0" aria-label="A working copy of pergula with made-up sessions and processes">
     <div class="bar">
       <i style="background:#ec6a5e"></i><i style="background:#f4bf4f"></i><i style="background:#61c554"></i>
       <span class="wintitle" id="winTitle">pergula</span>
@@ -308,13 +397,16 @@
             </svg>
             pergula
           </div>
+          <div class="tabs" id="tabs"></div>
           <input id="filter" type="search" placeholder="filter project or session" autocomplete="off">
           <button class="chip" id="chip" type="button" title="show every project again" hidden></button>
         </div>
 
         <div class="tree" id="tree"></div>
+        <nav class="side" id="side" hidden></nav>
 
         <div class="foot">
+          <button id="gauge" type="button" title="open the machine tab"></button>
           <button id="awake" type="button">keep awake</button>
           <div class="hours" id="hours" hidden></div>
         </div>
@@ -323,8 +415,9 @@
       <div class="pane">
         <div class="ptop">
           <div class="r1">
-            <span class="swatch"></span>
+            <span class="swatch" id="swatch"></span>
             <span class="title" id="title"></span>
+            <span class="pick"><button id="pause" type="button" hidden></button></span>
             <button class="icon" id="copyId" type="button" aria-label="copy session id">
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 6.5V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h.5"/></svg>
               <span class="tip">session id · copy</span>
@@ -337,6 +430,12 @@
           <div class="meta" id="meta"></div>
         </div>
         <div class="feed" id="feed"></div>
+        <div class="machine" id="machine" hidden>
+          <div class="tiles" id="tiles"></div>
+          <div class="mhead"><span>sort by</span><span class="pick" id="sorts"></span></div>
+          <div class="mrows" id="mrows"></div>
+        </div>
+        <div class="elsewhere" id="elsewhere" hidden></div>
       </div>
     </div>
 
@@ -347,7 +446,7 @@
       </div>
     </div>
 
-    <div class="toast" id="toast"></div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
   </div>
 
   <ul class="keys">
@@ -387,7 +486,7 @@
     <img src="focus.svg" alt="cmd+A then cmd+F leaves one project on the list; a click on the chip brings the others back" loading="lazy">
   </article>
 
-  <article class="feature">
+  <article class="feature" id="library-tab">
     <div class="copy">
       <p class="eyebrow">Snippets</p>
       <h3>The prompts you send every day, one key away</h3>
@@ -405,13 +504,23 @@
     <img src="resume.svg" alt="The arrow beside the session id copies a resume prompt, pasted into a new session in the terminal" loading="lazy">
   </article>
 
-  <article class="feature">
+  <article class="feature" id="work-tab">
     <div class="copy">
       <p class="eyebrow">Worktrees</p>
       <h3>Every worktree, and which are ready to go</h3>
       <p>One card for each git worktree of every repository a session ran in: the branch, the commits ahead of <code>origin/main</code>, the environment it serves and its sessions. A merged or left-behind one shows why, and the <code>make wt-down</code> command to copy; the tab never tears anything down itself.</p>
     </div>
     <img src="work.svg" alt="The work tab lists the worktrees of two repositories: one card turns from active to merged, waiting for the sweep, and a click copies its wt-down command, while another left behind says why wt-down would refuse it" loading="lazy">
+  </article>
+
+  <article class="feature" id="machine-tab">
+    <div class="copy">
+      <p class="eyebrow">Machine</p>
+      <h3>See which agent is slowing the Mac down</h3>
+      <p>Activity Monitor shows forty processes called <code>node</code>. The machine tab says whose they are: memory, CPU and power for each Claude session, app and service, and what a session <b>left behind</b> when it ended. The last 24 hours are kept, and <code>cpu · ram · swap</code> stays at the bottom of the sidebar on every tab.</p>
+      <p>Two clicks stop a stray server or a test run. A Homebrew service has a switch of its own.</p>
+    </div>
+    <img src="machine.png" alt="The machine tab: a session running end-to-end tests at the top with a stop button on each process, a server left behind by another session waiting for the second click, and the last 24 hours of memory" loading="lazy">
   </article>
 
   <article class="feature">
@@ -423,7 +532,7 @@
     <img src="awake.svg" alt="keep awake, two hours: the countdown runs in the sidebar while the agent finishes its work" loading="lazy">
   </article>
 
-  <article class="feature">
+  <article class="feature" id="usage-tab">
     <div class="copy">
       <p class="eyebrow">Usage</p>
       <h3>What each project costs, by the quota's week</h3>
@@ -445,34 +554,35 @@
 <section class="not wrap" aria-labelledby="notTitle">
   <h2 id="notTitle">What it does not do</h2>
   <ul>
-    <li><b>Talk to the network.</b> No fonts, no CDN, no analytics. The page is served from 127.0.0.1 and asks nothing of anywhere else.</li>
-    <li><b>Touch your transcripts.</b> It reads them. Nicknames, snippets and favourites are its own plain files under <code>~/.claude</code>.</li>
-    <li><b>Need installing.</b> One executable Python file and the standard library. No build step, no dependencies, no account.</li>
+    <li><b>Load anything from the network.</b> No fonts, no CDN, no analytics. The one call out is the work tab's: it asks GitHub, through your own <code>gh</code>, which pull requests a worktree's branch has.</li>
+    <li><b>Touch your transcripts.</b> It reads them. Nicknames, snippets, favourites, the usage sums and a day of machine readings are its own plain files under <code>~/.claude</code>.</li>
+    <li><b>Stop anything by itself.</b> A process ends, or a Homebrew service is switched, only when its button is pressed. Never a Claude session, an app or the system.</li>
+    <li><b>Need a build.</b> One executable Python file and the standard library. No dependencies, no account, and no sudo.</li>
   </ul>
 </section>
 
 <footer class="wrap">
-  <a href="https://github.com/battoni/pergula">github.com/battoni/pergula</a> · MIT licence · the sessions on this page are made up
+  <a href="https://github.com/battoni/pergula">github.com/battoni/pergula</a> · MIT licence · the sessions and processes on this page are made up
 </footer>
 
 <script>
 // A working copy of the interface over made-up data. Nothing here talks to a server.
 const PROJECTS = [
   { name: 'LEDGER', path: '~/Work/ledger', sessions: [
-    { id: '4c1e9a20-ledger', title: 'Reconcile the March imports', branch: 'main', state: 'ready', when: '12m', turns: [
+    { id: '4c1e9a20-ledger', title: 'Reconcile the March imports', branch: 'main', state: 'ready', when: '12min', color: '#6ba3d6', turns: [
       ['you', 'Three rows in March do not match the bank. Find out why before we close the month.'],
       ['claude', 'Two are one import run twice on the 14th; the third is a fee the bank books a day late.', 'imports/march.csv · 3 rows'],
       ['command', 'python reconcile.py --month 3  ·  0 left'],
     ] },
   ] },
   { name: 'atlas-api', path: '~/Work/atlas-api', sessions: [
-    { id: '91b0f3d2-atlas', title: 'Rate limits on the public routes', branch: 'limits', state: 'needs', when: '3m', turns: [
+    { id: '91b0f3d2-atlas', title: 'Rate limits on the public routes', branch: 'limits', state: 'needs', when: '3min', turns: [
       ['you', 'Put a rate limit on every public route. Sixty a minute per key is fine for now.'],
       ['claude', 'The middleware is in. Before I run the migration that adds the counters table, I need your go-ahead.', 'api/middleware/limit.ts · +74'],
     ] },
   ] },
   { name: 'ORCHARD', path: '~/Work/orchard', sessions: [
-    { id: 'f2a7c811-orchard', title: 'Wire checkout to the tax rules', branch: 'main', state: 'working', when: 'now', turns: [
+    { id: 'f2a7c811-orchard', title: 'Wire checkout to the tax rules', branch: 'main', state: 'working', when: 'now', color: '#7fb069', turns: [
       ['you', 'The tax table changed on the first. Make checkout read the new rates and keep the old ones for refunds.'],
       ['claude', 'Done. Rates now come from the dated table, so a refund uses the rate of the day it was paid.', 'checkout/tax.py · +48 −12'],
       ['command', 'make test  ·  212 passed'],
@@ -481,13 +591,13 @@ const PROJECTS = [
       ['you', 'Seed forty products for the spring catalogue, with photos from the fixtures folder.'],
       ['claude', 'Forty products and their photos are in. Six had no photo, so they use the placeholder.', 'db/seeds/spring.py · +212'],
     ] },
-    { id: 'a83e10f4-orchard', title: 'Review: supplier onboarding', branch: 'review', state: '', when: 'yesterday', turns: [
+    { id: 'a83e10f4-orchard', title: 'Review: supplier onboarding', branch: 'review', state: '', when: '9h', turns: [
       ['you', 'Review the supplier onboarding branch before I merge it.'],
       ['claude', 'Two things before merging: the tax id is never validated, and a failed upload leaves the supplier half created.'],
     ] },
   ] },
   { name: 'BRIGHTSIDE', path: '~/Work/brightside', sessions: [
-    { id: 'c4d29e57-bright', title: 'Landing page copy, second pass', branch: 'copy-pass', state: 'working', when: '5m', turns: [
+    { id: 'c4d29e57-bright', title: 'Landing page copy, second pass', branch: 'copy-pass', state: 'working', when: '5min', color: '#e08b4f', turns: [
       ['you', 'Shorter. No heading over six words, and lose the second testimonial.'],
       ['claude', 'Five sections now. The hero reads “Bright books, fair prices.”', 'src/pages/index.astro · +9 −31'],
       ['command', 'npm run build  ·  12 pages'],
@@ -526,6 +636,7 @@ const awake = document.getElementById('awake');
 const hours = document.getElementById('hours');
 const held = document.getElementById('held');
 
+let view = 'sessions';
 let selectedId = 'f2a7c811-orchard';
 let focusName = '';
 let visibleRows = [];
@@ -535,7 +646,7 @@ let chordAt = 0;
 let awakeUntil = 0;
 
 const CHORD_MS = 1000;
-const LOUD = { needs: 'needs you', error: 'error' };
+const LOUD = { needs: 'needs you', error: 'error', waiting: 'waiting on a shell' };
 
 function allSessions() {
   return PROJECTS.flatMap((project) => project.sessions.map((session) => ({ project, session })));
@@ -579,7 +690,7 @@ function drawTree() {
 
   if (!visibleRows.length) tree.appendChild(el('p', 'none', 'nothing found'));
 
-  chip.hidden = !focusName;
+  chip.hidden = !focusName || view !== 'sessions';
   chip.replaceChildren(el('span', '', 'focus'), el('b', '', focusName), el('span', '', '⌘A F'));
 
   const waiting = allSessions().filter((entry) => entry.session.state === 'needs').length;
@@ -592,23 +703,28 @@ function buildRow(session, ordinal) {
   row.type = 'button';
   row.classList.toggle('on', session.id === selectedId);
 
-  row.appendChild(el('span', 'light ' + session.state));
-  row.appendChild(el('span', 'name', session.title));
-
-  // The two states that ask for something take the place of the time.
-  const loud = LOUD[session.state];
-  const when = el('span', 'when', loud || session.when);
-  if (loud) when.classList.add(session.state);
-  row.appendChild(when);
-
   const hasNumber = ordinal <= 9;
   if (hasNumber) row.appendChild(el('span', 'num', String(ordinal)));
+
+  const dot = el('span', 'dot');
+  if (session.color) dot.style.background = session.color;
+  row.append(dot, el('span', 'name', session.title));
+
+  // A state that asks for something takes the place of the time.
+  const when = el('span', 'when', LOUD[session.state] || session.when);
+  if (session.state) {
+    when.classList.add('live', session.state);
+    when.prepend(el('span', 'light', '● '));
+  }
+  row.appendChild(when);
 
   row.addEventListener('click', () => pick(session.id));
   return row;
 }
 
 function drawPane() {
+  if (view !== 'sessions') return;
+
   const entry = current();
   if (!entry) return;
 
@@ -640,20 +756,36 @@ function pick(id) {
 }
 
 function say(text) {
-  toast.textContent = '✓ ' + text;
+  toast.textContent = text;
   toast.classList.add('on');
   clearTimeout(say.timer);
-  say.timer = setTimeout(() => toast.classList.remove('on'), 1400);
+  say.timer = setTimeout(() => toast.classList.remove('on'), 3000);
 }
 
-function copy(text, label) {
-  const done = () => say(label);
+// The page around the demo may refuse the clipboard; the demo answers either way.
+function copy(text, onCopied) {
   if (!navigator.clipboard) {
-    done();
+    onCopied();
     return;
   }
 
-  navigator.clipboard.writeText(text).then(done, done);
+  navigator.clipboard.writeText(text).then(onCopied, onCopied);
+}
+
+// The answer shows where the hint was, on the button that was clicked.
+function copyFromTop(button, text, answer) {
+  if (button.classList.contains('done')) return;
+
+  const tip = button.querySelector('.tip');
+  const hint = tip.textContent;
+  copy(text, () => {
+    tip.textContent = answer;
+    button.classList.add('done');
+    setTimeout(() => {
+      tip.textContent = hint;
+      button.classList.remove('done');
+    }, 1400);
+  });
 }
 
 function toggleFocus() {
@@ -706,9 +838,9 @@ function drawHits() {
     return;
   }
 
-  paletteHits.forEach(([title, group], index) => {
-    const hit = el('div', 'hit' + (index === paletteIndex ? ' on' : ''), title);
-    hit.appendChild(el('span', '', group));
+  paletteHits.forEach(([title, group, body], index) => {
+    const hit = el('div', 'hit' + (index === paletteIndex ? ' on' : ''));
+    hit.append(el('span', 'group', group + ' /'), el('span', '', title), el('span', 'peek', body));
     hit.addEventListener('click', () => usePalette(index));
     hitsEl.appendChild(hit);
   });
@@ -718,8 +850,15 @@ function usePalette(index) {
   const hit = paletteHits[index];
   if (!hit) return;
 
-  closePalette();
-  copy(hit[2], 'copied');
+  copy(hit[2], () => {
+    const row = hitsEl.children[index];
+    if (row) {
+      row.classList.add('done');
+      row.querySelector('.peek').textContent = 'copied';
+    }
+
+    setTimeout(closePalette, 480);
+  });
 }
 
 paletteInput.addEventListener('input', () => {
@@ -795,12 +934,424 @@ for (const count of [1, 2, 4, 8]) {
 
 setInterval(paintAwake, 15000);
 
+// ---- the machine tab, over processes that do not exist
+
+const side = document.getElementById('side');
+const tabs = document.getElementById('tabs');
+const gauge = document.getElementById('gauge');
+const pause = document.getElementById('pause');
+const machine = document.getElementById('machine');
+const tiles = document.getElementById('tiles');
+const sorts = document.getElementById('sorts');
+const mrows = document.getElementById('mrows');
+const elsewhere = document.getElementById('elsewhere');
+const swatch = document.getElementById('swatch');
+
+const TABS = ['sessions', 'library', 'usage', 'work', 'machine'];
+const KINDS = { '': 'all', session: 'sessions', app: 'apps', service: 'services', left: 'left behind', system: 'system' };
+const KIND_CHIP = { session: 'session', app: 'app', service: 'service', left: 'left behind', system: 'system' };
+const STATE_CHIP = { working: 'working', ready: 'ready', needs: 'needs you', waiting: 'waiting on a shell' };
+const COLUMNS = { memory: 'memory', cpu: 'cpu', watts: 'power' };
+
+// What macOS and everything too small to list hold, in GB, cores in percent and watts.
+const REST = { memory: 3.1, cpu: 80, watts: 9 };
+const MEMORY_SIZE = 16;
+const CORES = 8;
+
+// A line: name, memory in GB, cpu in percent, watts, and whether it can be stopped.
+const line = (label, memory, cpu, watts, canStop) => ({ label, memory, cpu, watts, canStop, base: { memory, cpu, watts } });
+const GROUPS = [
+  { key: 'orchard', kind: 'session', name: 'orchard', sessionId: 'f2a7c811-orchard', lines: [
+    line('chrome-headless-shell ×6', 2.6, 170, 1.8, true), line('node playwright', 0.9, 58, 0.7, true),
+    line('node vite :5173', 0.6, 24, 0.3, true), line('claude', 0.3, 18, 0.2, false)] },
+  { key: 'firefox', kind: 'app', name: 'Firefox', lines: [line('Firefox', 2.2, 26, 0.2, false)] },
+  { key: 'mysql', kind: 'service', name: 'mysql', service: { on: true }, lines: [line('mysqld', 2.1, 2, 0.1, false)] },
+  { key: 'system', kind: 'system', name: 'system', lines: [line('WindowServer', 0.9, 32, null, false)] },
+  { key: 'ledger', kind: 'left', name: 'ledger', title: 'Import the February statements · the session ended', lines: [
+    line('python http.server', 0.5, 8, 0.1, true), { ...line('esbuild', 0.3, 5, 0.1, true), stubborn: true }] },
+  { key: 'atlas', kind: 'session', name: 'atlas-api', sessionId: '91b0f3d2-atlas', lines: [line('claude', 0.4, 3, 0.1, false)] },
+  { key: 'bright', kind: 'session', name: 'brightside', sessionId: 'c4d29e57-bright', lines: [
+    line('node astro :4321', 0.5, 6, 0.1, true), line('claude', 0.3, 2, 0.1, false)] },
+];
+
+let machineKind = '';
+let machineSort = 'memory';
+let machinePaused = false;
+let machineOrder = [];
+let readAt = new Date();
+let armedKey = '';
+let armedAt = 0;
+const openRows = new Set(['ledger']);
+
+function sumOf(lines, field) {
+  const known = lines.filter((one) => one[field] !== null);
+  if (!known.length) return null;
+
+  return known.reduce((sum, one) => sum + one[field], 0);
+}
+
+function wholeMac() {
+  const lines = GROUPS.flatMap((group) => group.lines);
+  const memory = sumOf(lines, 'memory') + REST.memory;
+  return {
+    memory: memory,
+    cpu: Math.min(99, (sumOf(lines, 'cpu') + REST.cpu) / CORES),
+    watts: sumOf(lines, 'watts') + REST.watts,
+    swap: Math.max(0.4, (memory - 11) * 0.85),
+    high: memory > 13,
+  };
+}
+
+function gigabytes(value) {
+  return value.toFixed(1) + ' GB';
+}
+
+function wattsLabel(value) {
+  return value === null ? 'not readable' : value.toFixed(1) + ' W';
+}
+
+function coresLabel(cpu) {
+  const share = Math.round(cpu) + '%';
+  return cpu >= 10 ? (cpu / 100).toFixed(1) + ' cores · ' + share : share;
+}
+
+function clockLabel(when) {
+  return when.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+}
+
+function paintGauge() {
+  const now = wholeMac();
+  gauge.textContent = `cpu ${Math.round(now.cpu)}% · ram ${gigabytes(now.memory)} · swap ${gigabytes(now.swap)}`;
+  gauge.classList.toggle('alert', now.high);
+}
+
+function optionButton(label, on, act) {
+  const button = el('button', on ? 'on' : '', label);
+  button.type = 'button';
+  button.setAttribute('aria-pressed', String(on));
+  button.addEventListener('click', act);
+  return button;
+}
+
+function groupTitle(group) {
+  if (!group.sessionId) return group.title || '';
+
+  return allSessions().find((entry) => entry.session.id === group.sessionId).session.title;
+}
+
+function machineMatches(group) {
+  const needle = filter.value.trim().toLowerCase();
+  const fields = [group.name, groupTitle(group), ...group.lines.map((one) => one.label)];
+  return fields.some((field) => field.toLowerCase().includes(needle));
+}
+
+function machineGroups() {
+  const shown = GROUPS.filter((group) => (!machineKind || group.kind === machineKind) && machineMatches(group));
+  shown.sort((one, other) => (sumOf(other.lines, machineSort) || 0) - (sumOf(one.lines, machineSort) || 0));
+
+  // A row does not slide away from under the pointer while the figures move.
+  const holding = !machinePaused && mrows.matches(':hover');
+  if (holding) {
+    const place = (group) => (machineOrder.includes(group.key) ? machineOrder.indexOf(group.key) : machineOrder.length);
+    shown.sort((one, other) => place(one) - place(other));
+  }
+
+  machineOrder = shown.map((group) => group.key);
+  return shown;
+}
+
+// The first click arms, the second acts. Escape or a click elsewhere disarms.
+function armedButton(key, label, confirm, act) {
+  const armed = armedKey === key;
+  const button = el('button', 'mstop' + (armed ? ' armed' : ''), armed ? confirm : label);
+  button.type = 'button';
+  button.dataset.key = 'stop ' + key;
+  button.addEventListener('click', () => {
+    // The second half of a double-click is not a second decision.
+    const hasty = armed && Date.now() - armedAt < 500;
+    if (hasty) return;
+
+    armedKey = armed ? '' : key;
+    armedAt = Date.now();
+    if (armed) act();
+    drawMachine();
+  });
+  return button;
+}
+
+function disarm() {
+  if (!armedKey) return;
+
+  armedKey = '';
+  drawMachine();
+}
+
+function endLine(group, one) {
+  group.lines = group.lines.filter((other) => other !== one);
+  if (!group.lines.length) GROUPS.splice(GROUPS.indexOf(group), 1);
+
+  say(`${one.label} stopped · ${gigabytes(one.memory)} released`);
+}
+
+function stopLine(group, one, force) {
+  one.outcome = 'asking';
+  setTimeout(() => {
+    const stays = one.stubborn && !force;
+    if (stays) one.outcome = 'still';
+    if (!stays) endLine(group, one);
+
+    paintGauge();
+    drawMachine();
+  }, 1100);
+}
+
+function switchService(group, on) {
+  group.service.asking = true;
+  drawMachine();
+  setTimeout(() => {
+    group.service = { on: on };
+    if (!on) group.kept = group.lines;
+    group.lines = on ? group.kept : [];
+    say(on ? `${group.name} started` : `${group.name} stopped until the next login`);
+    paintGauge();
+    drawMachine();
+  }, 1100);
+}
+
+function lineAction(group, one) {
+  const box = el('span', 'act');
+  if (!one.canStop) return box;
+
+  const key = group.key + ' ' + one.label;
+  if (one.outcome === 'asking') {
+    box.textContent = 'stopping…';
+    return box;
+  }
+
+  if (one.outcome === 'still') {
+    box.append(el('span', 'still', 'still running'), armedButton(key, 'force', 'confirm force', () => stopLine(group, one, true)));
+    return box;
+  }
+
+  box.appendChild(armedButton(key, 'stop', 'confirm stop', () => stopLine(group, one, false)));
+  return box;
+}
+
+function serviceAction(group) {
+  const box = el('div', 'mservice');
+  if (group.service.asking) {
+    box.textContent = 'stopping…';
+    if (!group.service.on) box.textContent = 'starting…';
+    return box;
+  }
+
+  if (!group.service.on) {
+    const start = el('button', 'mstop', 'start');
+    start.type = 'button';
+    start.dataset.key = 'stop ' + group.key;
+    start.addEventListener('click', () => switchService(group, true));
+    box.append(el('span', '', 'stopped until the next login'), start);
+    return box;
+  }
+
+  box.append(el('span', '', 'Homebrew service · a stop lasts until the next login'),
+    armedButton(group.key, 'stop', `stop ${group.name} for every project`, () => switchService(group, false)));
+  return box;
+}
+
+function buildLines(group) {
+  const box = el('div', 'mlines');
+  for (const one of group.lines) {
+    const row = el('div', 'mline');
+    row.append(el('code', '', one.label), el('span', 'fig', gigabytes(one.memory)), el('span', 'fig share-of', Math.round(one.cpu) + '%'),
+      el('span', 'fig watts', one.watts === null ? '' : wattsLabel(one.watts)), lineAction(group, one));
+    box.appendChild(row);
+  }
+
+  if (group.service) box.appendChild(serviceAction(group));
+  return box;
+}
+
+function buildGroup(group, most) {
+  const open = openRows.has(group.key);
+  const row = el('button', 'mrow');
+  row.type = 'button';
+  row.dataset.key = group.key;
+  row.setAttribute('aria-expanded', String(open));
+
+  const who = el('span', 'who-row');
+  who.append(el('b', '', group.name), el('span', 'kind', KIND_CHIP[group.kind]));
+  const session = group.sessionId && allSessions().find((entry) => entry.session.id === group.sessionId).session;
+  if (session) who.appendChild(el('span', 'kind ' + session.state, STATE_CHIP[session.state]));
+
+  const off = group.service && !group.service.on;
+  if (off) who.appendChild(el('span', 'kind', 'stopped'));
+
+  const share = el('span', 'share');
+  const fill = el('i');
+  fill.style.width = Math.max(0.5, 100 * (sumOf(group.lines, machineSort) || 0) / most) + '%';
+  share.appendChild(fill);
+
+  const about = el('span', 'about');
+  const title = groupTitle(group);
+  about.appendChild(who);
+  if (title) about.appendChild(el('small', '', title));
+  about.appendChild(share);
+
+  const watts = off ? 0 : sumOf(group.lines, 'watts');
+  row.append(about, el('span', 'fig', gigabytes(sumOf(group.lines, 'memory') || 0)),
+    el('span', 'fig', coresLabel(sumOf(group.lines, 'cpu') || 0)), el('span', 'fig', wattsLabel(watts)));
+  row.addEventListener('click', () => {
+    if (open) openRows.delete(group.key);
+    if (!open) openRows.add(group.key);
+    drawMachine();
+  });
+
+  const box = el('div', 'mgroup');
+  box.appendChild(row);
+  if (open) box.appendChild(buildLines(group));
+  return box;
+}
+
+function buildTile(label, value, note, high) {
+  const tile = el('div', 'tile', label);
+  tile.append(el('b', '', value), el('span', high ? 'kind high' : '', note));
+  return tile;
+}
+
+function drawTiles() {
+  const now = wholeMac();
+  tiles.replaceChildren(
+    buildTile('cpu', Math.round(now.cpu) + '%', CORES + ' cores'),
+    buildTile('memory', gigabytes(now.memory), now.high ? 'pressure high' : 'of ' + MEMORY_SIZE + ' GB', now.high),
+    buildTile('swap', gigabytes(now.swap), 'whole Mac'),
+    buildTile('power', wattsLabel(now.watts), 'whole Mac'));
+}
+
+function drawSide() {
+  side.replaceChildren(...Object.entries(KINDS).map(([kind, label]) => {
+    const button = optionButton(label, kind === machineKind, () => {
+      machineKind = kind;
+      drawMachine();
+    });
+    button.dataset.key = 'kind ' + kind;
+    button.appendChild(el('span', '', String(GROUPS.filter((group) => !kind || group.kind === kind).length)));
+    return button;
+  }));
+}
+
+function drawMachine() {
+  if (view !== 'machine') return;
+
+  // Redrawing takes the focused button with it, so its twin gets the focus.
+  const focused = demo.contains(document.activeElement) ? document.activeElement.dataset.key : '';
+
+  titleEl.textContent = 'machine';
+  metaEl.textContent = (machinePaused ? 'paused · reading from ' : 'read at ') + clockLabel(readAt);
+  pause.textContent = machinePaused ? 'resume' : 'pause';
+  pause.className = machinePaused ? 'on' : '';
+  pause.setAttribute('aria-pressed', String(machinePaused));
+
+  drawTiles();
+  drawSide();
+  sorts.replaceChildren(...Object.entries(COLUMNS).map(([column, label]) => {
+    const button = optionButton(label, column === machineSort, () => {
+      machineSort = column;
+      drawMachine();
+    });
+    button.dataset.key = 'sort ' + column;
+    return button;
+  }));
+
+  const shown = machineGroups();
+  const most = Math.max(0.001, ...shown.map((group) => sumOf(group.lines, machineSort) || 0));
+  mrows.replaceChildren(...shown.map((group) => buildGroup(group, most)));
+  if (!shown.length) mrows.appendChild(el('p', 'none', 'nothing found'));
+
+  const twin = focused && [...demo.querySelectorAll('[data-key]')].find((node) => node.dataset.key === focused);
+  if (twin) twin.focus({ preventScroll: true });
+}
+
+// A new reading: every figure moves a little around where it was.
+function readMachine() {
+  if (machinePaused) return;
+
+  readAt = new Date();
+  for (const one of GROUPS.flatMap((group) => group.lines)) {
+    const drift = 0.85 + Math.random() * 0.3;
+    one.memory = one.base.memory * (0.97 + Math.random() * 0.06);
+    one.cpu = one.base.cpu * drift;
+    if (one.watts !== null) one.watts = one.base.watts * drift;
+  }
+
+  paintGauge();
+  drawMachine();
+}
+
+// ---- tabs
+
+function filtered() {
+  drawTree();
+  drawMachine();
+}
+
+function paintView() {
+  tabs.replaceChildren(...TABS.map((name) => optionButton(name, name === view, () => setView(name))));
+
+  const onSessions = view === 'sessions';
+  const onMachine = view === 'machine';
+  const filterable = onSessions || onMachine;
+  for (const node of [tree, feed, swatch, document.getElementById('copyId'), document.getElementById('resume')]) node.hidden = !onSessions;
+  for (const node of [side, machine, pause]) node.hidden = !onMachine;
+  elsewhere.hidden = filterable;
+  filter.hidden = !filterable;
+  filter.placeholder = onMachine ? 'filter process or project' : 'filter project or session';
+  chip.hidden = !onSessions || !focusName;
+  if (filterable) return;
+
+  titleEl.textContent = view;
+  metaEl.textContent = '';
+  const link = el('a', '', 'see it below');
+  link.href = `#${view}-tab`;
+  elsewhere.replaceChildren(`the ${view} tab is not part of this demo · `, link);
+}
+
+function setView(next) {
+  view = next;
+  filter.value = '';
+  armedKey = '';
+  paintView();
+  drawTree();
+  drawPane();
+  drawMachine();
+  tabs.children[TABS.indexOf(view)].focus({ preventScroll: true });
+}
+
+gauge.addEventListener('click', () => setView('machine'));
+
+pause.addEventListener('click', () => {
+  machinePaused = !machinePaused;
+  drawMachine();
+});
+
+document.addEventListener('click', (event) => {
+  const onStop = event.target.closest('.mstop');
+  if (!onStop) disarm();
+});
+
+demo.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') disarm();
+});
+
+setInterval(readMachine, 3000);
+
 // ---- the agents keep moving, the way real ones do
 
 const LIFE = [
   ['91b0f3d2-atlas', 'working'], ['c4d29e57-bright', 'ready'], ['07d5be6c-orchard', 'working'],
-  ['91b0f3d2-atlas', 'ready'], ['f2a7c811-orchard', 'needs'], ['c4d29e57-bright', 'working'],
+  ['91b0f3d2-atlas', 'ready'], ['f2a7c811-orchard', 'needs'], ['c4d29e57-bright', 'waiting'],
   ['07d5be6c-orchard', 'ready'], ['91b0f3d2-atlas', 'needs'], ['f2a7c811-orchard', 'working'],
+  ['c4d29e57-bright', 'working'],
 ];
 let lifeStep = 0;
 
@@ -815,6 +1366,7 @@ setInterval(() => {
   entry.session.state = state;
   entry.session.when = state === 'working' ? 'now' : entry.session.when;
   drawTree();
+  if (view === 'machine') drawMachine();
 }, 4500);
 
 // ---- keys, only while the demo has focus, so the rest of the page keeps its own
@@ -860,6 +1412,8 @@ demo.addEventListener('keydown', (event) => {
     return;
   }
 
+  if (view !== 'sessions') return;
+
   const id = visibleRows[Number(event.key) - 1];
   if (!id) return;
 
@@ -881,18 +1435,18 @@ demo.addEventListener('mousedown', (event) => {
   demo.focus();
 });
 
-filter.addEventListener('input', drawTree);
+filter.addEventListener('input', filtered);
 filter.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
 
   filter.value = '';
-  drawTree();
+  filtered();
   demo.focus();
 });
 
 chip.addEventListener('click', toggleFocus);
-document.getElementById('copyId').addEventListener('click', () => copy(selectedId, 'id copied'));
-document.getElementById('resume').addEventListener('click', () => copy(resumePrompt(), 'prompt copied'));
+document.getElementById('copyId').addEventListener('click', (event) => copyFromTop(event.currentTarget, selectedId, 'id copied'));
+document.getElementById('resume').addEventListener('click', (event) => copyFromTop(event.currentTarget, resumePrompt(), 'prompt copied'));
 
 document.getElementById('copyInstall').addEventListener('click', (event) => {
   const text = 'curl -fsSLO https://raw.githubusercontent.com/battoni/pergula/main/pergula\nchmod +x pergula && ./pergula --install';
@@ -909,6 +1463,8 @@ document.getElementById('copyInstall').addEventListener('click', (event) => {
 drawTree();
 drawPane();
 paintAwake();
+paintView();
+paintGauge();
 </script>
 </body>
 </html>
