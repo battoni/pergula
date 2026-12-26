@@ -2246,6 +2246,31 @@ class WriteGuard(unittest.TestCase):
         self.assertEqual(self.post("/api/machine/stop", Origin="http://127.0.0.1:3000"), 403)
         self.assertEqual(self.post("/api/machine/stop", Host="localhost.evil.example"), 403)
 
+    def get(self, route, host):
+        import http.client
+        connection = http.client.HTTPConnection(self.own, timeout=10)
+        self.addCleanup(connection.close)
+        connection.putrequest("GET", route, skip_host=True)
+        if host is not None:
+            connection.putheader("Host", host)
+        connection.endheaders()
+        return connection.getresponse().status
+
+    def test_no_read_answers_to_another_name(self):
+        """DNS rebinding: the page's own name, pointed here after it loaded."""
+        source = (Path(__file__).parent / "pergula").read_text()
+        routes = set(re.findall(r'parsed\.path == "([^"]+)"', source)) | {"/icon.png"}
+        self.assertLessEqual({"/", "/api/state", "/api/index", "/api/snippets"}, routes)
+        for route in routes:
+            self.assertEqual(self.get(route, "evil.example:7373"), 403, route)
+
+        for host in ("127.0.0.1.evil.example", "localhost.evil.example", "evil.example#127.0.0.1", "", None):
+            self.assertEqual(self.get("/api/ping", host), 403, host)
+
+    def test_the_names_of_this_mac_answer(self):
+        for host in (self.own, "localhost", "LOCALHOST:8000", "127.0.0.1"):
+            self.assertEqual(self.get("/api/ping", host), 200, host)
+
     def test_a_malformed_stop_is_refused(self):
         for targets in ([], [[1, 5]], [["12", 5]], [[12]], [[True, 5]], [[-9, 5]], "12"):
             body = json.dumps({"targets": targets}).encode()

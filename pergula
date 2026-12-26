@@ -3238,6 +3238,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_payload(200, body, "application/json; charset=utf-8")
 
     def do_GET(self):
+        if not self.asked_by_name():
+            self.send_payload(403, b"forbidden", "text/plain; charset=utf-8")
+            return
+
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         since = (query.get("since") or [""])[0]
@@ -3361,16 +3365,21 @@ class Handler(BaseHTTPRequestHandler):
 
         return body if isinstance(body, dict) else None
 
+    def asked_by_name(self) -> bool:
+        """A site can point its own name at 127.0.0.1 once its page is open, and
+        the browser then lets it read the answers as its own: every transcript.
+        The name it used is still in Host. Any port, because a tunnel to this
+        one is still the person's own page."""
+        host = self.headers.get("Host") or ""
+        return re.fullmatch(r"(127\.0\.0\.1|localhost)(:\d+)?", host, re.IGNORECASE) is not None
+
     def from_this_page(self) -> bool:
         """Any page open in the browser can post to 127.0.0.1. Its own Origin
-        gives it away; a name it points at this address shows in Host; and JSON
-        is a type it may not send across without asking first."""
-        host = self.headers.get("Host") or ""
+        gives it away, and JSON is a type it may not send across without asking
+        first."""
         origin = self.headers.get("Origin")
-        # Any port: a tunnel to this one is still the person's own page.
-        own_host = re.fullmatch(r"(127\.0\.0\.1|localhost)(:\d+)?", host) is not None
-        own_origin = origin is None or origin == f"http://{host}"
-        return own_host and own_origin and self.headers.get_content_type() == "application/json"
+        own_origin = origin is None or origin == f"http://{self.headers.get('Host')}"
+        return self.asked_by_name() and own_origin and self.headers.get_content_type() == "application/json"
 
     def stop_process(self, payload: dict):
         targets = payload.get("targets")

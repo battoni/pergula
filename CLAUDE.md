@@ -110,8 +110,9 @@ to save wins.
 **`can_stop` is a security boundary.** The page names a pid and its start time;
 `stop_processes` decides again on a fresh table, and the tests treat it as one.
 Homebrew services go through `launchctl bootout`, never a signal: with
-`KeepAlive` they come back. Every POST passes `from_this_page`, so a new write
-route is covered by being in the `routes` table.
+`KeepAlive` they come back. Every request passes `asked_by_name`, against DNS
+rebinding, and every POST `from_this_page` as well, so a new write route is
+covered by being in the `routes` table.
 
 **Transcripts only ever grow.** `parse_transcript` relies on that to parse
 incrementally from a saved byte offset. The offset bookkeeping fails silently, so

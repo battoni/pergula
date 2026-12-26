@@ -399,7 +399,10 @@ answer five minutes. It sends nothing of yours; without `gh` the cards simply
 show no PR. Even the Claude mark in the interface is drawn in JavaScript rather
 than fetched, so the page itself makes no request at all.
 
-The `127.0.0.1` binding is deliberate.
+The `127.0.0.1` binding is deliberate. Requests have to be for `127.0.0.1`
+or `localhost` too, on any port, so a site cannot point its own name here and
+read the transcripts. A tunnel works as long as it is opened under one of those
+two names; a proxy under another name is refused.
 
 ## Requirements
 
