@@ -24,7 +24,9 @@ permissions:
 jobs:
   test:
     name: tests and conventions
-    runs-on: ubuntu-latest
+    # Pinned: 3.9 is what the launch agent runs on macOS, and the newer images
+    # do not offer it.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 

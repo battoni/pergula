@@ -27,6 +27,8 @@ from __future__ import annotations
 import argparse
 import base64
 import bisect
+import ctypes
+import functools
 import json
 import os
 import plistlib
@@ -276,6 +278,31 @@ SHOWN_OPENINGS = tuple(TYPED_OPENING + kind.encode() + b'"' for kind in CONVERSA
 # behind the one the page knows about, with no way to reach it.
 _CAFFEINE = {"child": None, "until": 0.0}
 _CAFFEINE_LOCK = threading.Lock()
+
+
+# The machine tab. A reading every half minute with nobody looking, every three
+# seconds while the tab is open, and one point a minute kept for a day.
+MACHINE_PATH = Path.home() / ".claude" / "pergula-machine.json"
+MACHINE_VERSION = 1
+MACHINE_IDLE = 30
+MACHINE_WATCHED = 3
+MACHINE_WATCH_FOR = 12
+MACHINE_GAP = 120
+MACHINE_HISTORY = 24 * 3600
+MACHINE_SAVE_EVERY = 300
+MACHINE_LINES = 30
+APP_COMMAND = re.compile(
+    r"(?:/System|" + re.escape(str(Path.home())) + r")?/Applications/(?:[^/]+/)*?([^/]+)\.app/")
+INTERPRETERS = r"(node|bun|deno|python[\d.]*|php[\d.]*|ruby|npm|npx|sh|bash|zsh)$"
+PRELOAD_FLAGS = {"-r", "--require", "--import", "--loader"}
+KNOWN_SERVICES = {"mysqld", "mongod", "redis-server", "postgres", "nginx", "php-fpm", "memcached", "dnsmasq"}
+_MACHINE = {"table": {}, "at": 0.0, "seen": {}, "services": {}, "whole": None, "kinds": None,
+            "slowAt": 0.0, "ticks": [], "answer": None, "points": [], "pending": [], "savedAt": 0.0,
+            "watchedUntil": 0.0}
+_MACHINE_LOCK = threading.Lock()
+_MACHINE_WAKE = threading.Event()
+_TOTALS = {"ticks": [], "at": 0.0, "answer": None}
+_TOTALS_LOCK = threading.Lock()
 
 
 # HELPERS
@@ -2384,6 +2411,601 @@ def work_index() -> dict:
     return {"worktrees": cards, "github": all(card["github"] for card in cards)}
 
 
+# THE MACHINE
+
+# What is using this Mac, by Claude session, app and service. The figures come
+# from the kernel, without sudo: a process of another user (root, mostly) only
+# gives CPU and resident memory, through `ps`, and never its power. None of the
+# private fields is a promise from Apple, so each reading may come back None and
+# the page leaves that figure out.
+
+RUSAGE_FIELDS = (
+    "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins", "wired_size",
+    "resident_size", "phys_footprint", "proc_start_abstime", "proc_exit_abstime",
+    "child_user_time", "child_system_time", "child_pkg_idle_wkups", "child_interrupt_wkups",
+    "child_pageins", "child_elapsed_abstime", "diskio_bytesread", "diskio_byteswritten",
+    "cpu_time_qos_default", "cpu_time_qos_maintenance", "cpu_time_qos_background",
+    "cpu_time_qos_utility", "cpu_time_qos_legacy", "cpu_time_qos_user_initiated",
+    "cpu_time_qos_user_interactive", "billed_system_time", "serviced_system_time",
+    "logical_writes", "lifetime_max_phys_footprint", "instructions", "cycles", "billed_energy",
+    "serviced_energy", "interval_max_phys_footprint", "runnable_time", "flags", "user_ptime",
+    "system_ptime", "pinstructions", "pcycles", "energy_nj", "penergy_nj",
+    "secure_time_in_system", "secure_ptime_in_system", "neural_footprint",
+    "lifetime_max_neural_footprint", "interval_max_neural_footprint",
+)
+
+
+class ProcessUsage(ctypes.Structure):
+    """`struct rusage_info_v6`, from <sys/resource.h>. The kernel writes the
+    whole of it, so a field missing here would be memory overwritten."""
+    _fields_ = [("uuid", ctypes.c_uint8 * 16),
+                *[(name, ctypes.c_uint64) for name in RUSAGE_FIELDS],
+                ("reserved", ctypes.c_uint64 * 9)]
+
+
+class SwapUsage(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                ("used", ctypes.c_uint64), ("pagesize", ctypes.c_uint32),
+                ("encrypted", ctypes.c_uint32)]
+
+
+class Timebase(ctypes.Structure):
+    _fields_ = [("numerator", ctypes.c_uint32), ("denominator", ctypes.c_uint32)]
+
+
+def open_kernel():
+    """The system library with its signatures declared, or None off macOS."""
+    if sys.platform != "darwin":
+        return None
+
+    try:
+        library = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        library.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        library.mach_host_self.restype = ctypes.c_uint
+        library.host_processor_info.argtypes = [
+            ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint)), ctypes.POINTER(ctypes.c_uint)]
+        library.vm_deallocate.argtypes = [ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
+        library.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p,
+                                         ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p,
+                                         ctypes.c_size_t]
+        base = Timebase()
+        library.mach_timebase_info(ctypes.byref(base))
+        task = ctypes.c_uint.in_dll(library, "mach_task_self_").value
+        return {"library": library, "host": library.mach_host_self(), "task": task,
+                "tick": base.numerator / base.denominator / 1e9}
+    except (OSError, AttributeError, ValueError, ZeroDivisionError):
+        return None
+
+
+KERNEL = open_kernel()
+
+
+def output_of(*command: str) -> str:
+    try:
+        return subprocess.run(command, capture_output=True, text=True, errors="replace",
+                              timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def sysctl_into(name: str, target) -> bool:
+    if KERNEL is None:
+        return False
+
+    size = ctypes.c_size_t(ctypes.sizeof(target))
+    return KERNEL["library"].sysctlbyname(name.encode(), ctypes.byref(target), ctypes.byref(size), None, 0) == 0
+
+
+def process_usage(pid: int) -> dict | None:
+    """What one process has used since it started, or None when it is not ours."""
+    if KERNEL is None:
+        return None
+
+    usage = ProcessUsage()
+    refused = KERNEL["library"].proc_pid_rusage(pid, 6, ctypes.byref(usage)) != 0
+    if refused:
+        return None
+
+    return {
+        "cpu": (usage.user_time + usage.system_time) * KERNEL["tick"],
+        "fast": (usage.user_ptime + usage.system_ptime) * KERNEL["tick"],
+        "joules": usage.energy_nj / 1e9,
+        "memory": usage.phys_footprint,
+        "start": usage.proc_start_abstime,
+    }
+
+
+def core_ticks() -> list[tuple[int, int]]:
+    """Per core, the ticks spent busy and the ticks in all, since boot."""
+    if KERNEL is None:
+        return []
+
+    library = KERNEL["library"]
+    cores, length = ctypes.c_uint(), ctypes.c_uint()
+    ticks = ctypes.POINTER(ctypes.c_uint)()
+    failed = library.host_processor_info(KERNEL["host"], 2, ctypes.byref(cores),
+                                         ctypes.byref(ticks), ctypes.byref(length)) != 0
+    if failed:
+        return []
+
+    # user, system, idle, nice
+    readings = [tuple(ticks[core * 4 + state] for state in range(4)) for core in range(cores.value)]
+
+    # The kernel maps a fresh page for every answer. Never handed back, a
+    # process that asks all day would grow all day.
+    address = ctypes.cast(ticks, ctypes.c_void_p).value
+    library.vm_deallocate(KERNEL["task"], address, length.value * ctypes.sizeof(ctypes.c_uint))
+
+    return [(sum(reading) - reading[2], sum(reading)) for reading in readings]
+
+
+def core_loads(before: list[tuple[int, int]], after: list[tuple[int, int]]) -> list[float]:
+    """Percent busy per core between two readings. The counters are 32 bits wide
+    and wrap, so the differences are taken modulo that."""
+    loads = []
+    for (busy_was, all_was), (busy, everything) in zip(before, after):
+        total = (everything - all_was) % 2 ** 32
+        worked = (busy - busy_was) % 2 ** 32
+        loads.append(min(100.0, 100 * worked / total) if total else 0.0)
+
+    return loads
+
+
+def core_kinds() -> list[str]:
+    """`P` for a fast core, `E` for an efficient one, in the kernel's order."""
+    tree = output_of("ioreg", "-p", "IODeviceTree", "-r", "-n", "cpus", "-l", "-w0")
+    return re.findall(r'"cluster-type" = <"([A-Z])', tree)
+
+
+def memory_used(listing: str) -> int:
+    """The figure Activity Monitor calls memory used: what apps hold, what is
+    wired, and what the compressor occupies. The file cache is left out,
+    because macOS gives it back the moment something asks."""
+    page = re.search(r"page size of (\d+) bytes", listing)
+    if not page:
+        return 0
+
+    pages = {name: int(count) for name, count in re.findall(r"^(.+?):\s+(\d+)\.$", listing, re.MULTILINE)}
+    held = (pages.get("Anonymous pages", 0) - pages.get("Pages purgeable", 0)
+            + pages.get("Pages wired down", 0) + pages.get("Pages occupied by compressor", 0))
+    return max(0, held) * int(page.group(1))
+
+
+def whole_watts() -> float | None:
+    """What the whole Mac draws, screen included. Only a Mac with a battery
+    reports it, and it refreshes every minute or so."""
+    match = re.search(r'"SystemLoad"=(\d+)', output_of("ioreg", "-rn", "AppleSmartBattery", "-w0"))
+    if not match:
+        return None
+
+    # A load past any laptop's charger is a negative number read as unsigned.
+    watts = int(match.group(1)) / 1000
+    return watts if 0 < watts < 500 else None
+
+
+def machine_totals() -> dict:
+    """The figures of the sidebar line. Cheap enough to be asked for every few
+    seconds; two pages asking together share one answer."""
+    with _TOTALS_LOCK:
+        now = time.time()
+        fresh = _TOTALS["answer"] is not None and now - _TOTALS["at"] < 2
+        if fresh:
+            return _TOTALS["answer"]
+
+        ticks = core_ticks()
+        loads = core_loads(_TOTALS["ticks"], ticks)
+        if not loads and ticks:
+            time.sleep(0.2)
+            _TOTALS["ticks"], ticks = ticks, core_ticks()
+            loads = core_loads(_TOTALS["ticks"], ticks)
+
+        swap, size, pressure = SwapUsage(), ctypes.c_uint64(), ctypes.c_int()
+        swap_read = sysctl_into("vm.swapusage", swap)
+        sysctl_into("hw.memsize", size)
+        sysctl_into("kern.memorystatus_vm_pressure_level", pressure)
+        _TOTALS["ticks"], _TOTALS["at"] = ticks, now
+        _TOTALS["answer"] = {
+            "supported": KERNEL is not None,
+            "cores": [round(load) for load in loads],
+            "cpu": round(sum(loads) / len(loads), 1) if loads else None,
+            "memory": memory_used(output_of("vm_stat")) if KERNEL else 0,
+            "memorySize": size.value,
+            "swap": swap.used if swap_read else None,
+            "swapSize": swap.total,
+            # 1 normal, 2 warning, 4 critical
+            "pressure": pressure.value,
+        }
+        return _TOTALS["answer"]
+
+
+def clock_seconds(text: str) -> float:
+    """`ps -o time` reads `[[dd-]hh:]mm:ss.cc`."""
+    days, _, clock = text.rpartition("-")
+    total = 0.0
+    for field in clock.split(":"):
+        total = total * 60 + float(field)
+
+    return total + (int(days) if days else 0) * 86400
+
+
+def machine_table() -> dict:
+    """Every process, with what the kernel or `ps` says it has used so far."""
+    table = {}
+    for line in output_of("ps", "-A", "-o", "pid=,ppid=,rss=,time=,etime=,command=").splitlines():
+        parts = line.split(None, 5)
+        complete = len(parts) == 6 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()
+        if not complete:
+            continue
+
+        pid = int(parts[0])
+        try:
+            row = {"ppid": int(parts[1]), "command": parts[5], "age": elapsed_seconds(parts[4]),
+                   "cpu": clock_seconds(parts[3]), "memory": int(parts[2]) * 1024,
+                   "fast": None, "joules": None, "start": 0}
+        except ValueError:
+            continue
+
+        row.update(process_usage(pid) or {})
+        table[pid] = row
+
+    return table
+
+
+@functools.lru_cache(maxsize=4096)
+def process_label(command: str) -> str:
+    """A short name. Arguments stay out of it, beyond the script an interpreter
+    runs and the port: a command line can carry a password."""
+    app = APP_COMMAND.match(command)
+    if app:
+        return Path(re.split(r" -", command, maxsplit=1)[0]).name[:60]
+
+    words = command.split()
+    name = Path(words[0].rstrip(":")).name if words else "?"
+    label = name
+    interprets = re.match(INTERPRETERS, name, re.IGNORECASE)
+    if interprets:
+        loaded = {position + 1 for position, word in enumerate(words) if word in PRELOAD_FLAGS}
+        script = next((word for position, word in enumerate(words)
+                       if position and position not in loaded and not word.startswith("-")), "")
+        inline = {"-c", "-e", "-p", "-lc"} & set(words[1:]) or (name.startswith("php") and "-r" in words)
+        label = f"{name} {Path(script).name}" if script and not inline else name
+
+    port = re.search(r"--port[ =](\d{2,5})\b", command)
+    return (label[:60] + (f" :{port.group(1)}" if port else "")).strip()
+
+
+def service_names() -> dict:
+    """pid -> name of the launchd jobs that are neither Apple's nor an app."""
+    names = {}
+    for line in output_of("launchctl", "list").splitlines():
+        parts = line.split("\t")
+        running = len(parts) == 3 and parts[0].isdigit()
+        if not running:
+            continue
+
+        apples = parts[2].split(".")[1:2] == ["apple"]
+        internal = apples or parts[2].startswith(("application.", "0x"))
+        if not internal:
+            names[int(parts[0])] = re.sub(r"^homebrew\.mxcl\.", "", parts[2])
+
+    return names
+
+
+def ancestry(table: dict, pid: int) -> list[int]:
+    """The process and everything above it, short of launchd."""
+    line = []
+    while pid in table and pid > 1 and pid not in line:
+        line.append(pid)
+        pid = table[pid]["ppid"]
+
+    return line
+
+
+def owner_of(table: dict, pid: int, sessions: dict, services: dict, seen: dict) -> tuple[str, str]:
+    """(kind, name): the nearest Claude session above it, else the session it
+    was last seen under, else its app, else its service, else the system.
+    `sessions` is pid -> session id, of the live ones."""
+    line = ancestry(table, pid)
+    for step in line:
+        if step in sessions:
+            return "session", sessions[step]
+
+    # A dev server that let go of its parent has only launchd above it. Where it
+    # came from is known if it was seen before that, by it or by an ancestor.
+    for step in line:
+        known = seen.get(step)
+        remembered = known and known["start"] == table[step]["start"]
+        if remembered:
+            alive = known["session"] in sessions.values()
+            return ("session" if alive else "left"), known["session"]
+
+    for step in reversed(line):
+        app = APP_COMMAND.match(table[step]["command"])
+        if app:
+            return "app", app.group(1)
+
+    for step in line:
+        if step in services:
+            return "service", services[step]
+
+    for step in reversed(line):
+        name = process_label(table[step]["command"]).split(" ")[0]
+        if name in KNOWN_SERVICES:
+            return "service", name
+
+    return "system", "system"
+
+
+def session_card(session: str, live: dict) -> dict:
+    """The names a row shows for a session: its project, title and state."""
+    path = next(iter(PROJECTS.glob(f"*/{session}.jsonl")), None)
+    meta = {}
+    if path is not None:
+        try:
+            meta = session_meta(path)
+        except OSError:
+            meta = {}
+
+    running = live.get(session) or {}
+    cwd = meta.get("cwd") or (process_cwd(running["pid"]) if running else "")
+    slug, home = home_of({"cwd": cwd, "slug": meta.get("slug") or project_slug(Path(cwd or "/"))})
+    tab = "" if meta.get("customTitle") else running.get("tab", "")
+    return {
+        "project": load_names().get(slug) or Path(home or slug).name,
+        "title": tab or meta.get("title") or running.get("name") or "",
+        "state": running.get("state", ""),
+    }
+
+
+def remember_owners(table: dict, sessions: dict, seen: dict, cards: dict) -> dict:
+    """What is under a session now, plus what was and is still running. The
+    start time tells a survivor from a stranger that got the same pid."""
+    kept = {pid: known for pid, known in seen.items()
+            if pid in table and known["start"] == table[pid]["start"]}
+    for pid, row in table.items():
+        above = next((step for step in ancestry(table, pid) if step in sessions), 0)
+        # Without a start time (another user's process) there is no telling.
+        followed = above and pid not in sessions and row["start"]
+        if not followed:
+            continue
+
+        session = sessions[above]
+        card = cards.get(session) or {}
+        kept[pid] = {"start": row["start"], "session": session,
+                     "project": card.get("project", ""), "title": card.get("title", "")}
+
+    return kept
+
+
+def used_between(was: dict | None, row: dict, span: float) -> dict:
+    """CPU in percent of one core and power in watts, over `span` seconds. A
+    process that was not there before did all its work since."""
+    same = was is not None and was["start"] == row["start"] and was["cpu"] <= row["cpu"] + 0.02
+    base = was if same else {"cpu": 0.0, "fast": 0.0, "joules": 0.0}
+    newborn = same or row["age"] <= span + 2
+    if not newborn:
+        return {"cpu": 0.0, "fast": None, "watts": None}
+
+    measured = row["joules"] is not None
+    return {
+        "cpu": max(0.0, row["cpu"] - base["cpu"]) / span * 100,
+        "fast": max(0.0, row["fast"] - (base["fast"] or 0)) / span * 100 if measured else None,
+        "watts": max(0.0, row["joules"] - (base["joules"] or 0)) / span if measured else None,
+    }
+
+
+def add_known(total: float | None, value: float | None) -> float | None:
+    if value is None:
+        return total
+
+    return (total or 0.0) + value
+
+
+def machine_groups(before: dict, table: dict, span: float, sessions: dict, services: dict,
+                   seen: dict, cards: dict) -> list[dict]:
+    """One row per session, app, service and leftover, and one for the system."""
+    groups: dict[tuple, dict] = {}
+    for pid, row in table.items():
+        kind, name = owner_of(table, pid, sessions, services, seen)
+        used = used_between(before.get(pid), row, span)
+        group = groups.get((kind, name))
+        if group is None:
+            card = cards.get(name) or {}
+            if kind == "left":
+                card = next((known for known in seen.values() if known["session"] == name), {})
+
+            group = groups[(kind, name)] = {
+                "key": f"{kind}:{name}", "kind": kind, "name": card.get("project") or name,
+                "title": card.get("title", ""), "state": card.get("state", ""),
+                "session": name if kind in ("session", "left") else "",
+                "memory": 0, "cpu": 0.0, "fast": None, "watts": None, "count": 0, "processes": {},
+            }
+
+        label = process_label(row["command"])
+        line = group["processes"].setdefault(label, {
+            "label": label, "pids": [], "age": 0, "memory": 0, "cpu": 0.0, "watts": None})
+        line["pids"].append(pid)
+        line["age"] = max(line["age"], row["age"])
+        group["count"] += 1
+        group["fast"] = add_known(group["fast"], used["fast"])
+        for target in (group, line):
+            target["memory"] += row["memory"]
+            target["cpu"] += used["cpu"]
+            target["watts"] = add_known(target["watts"], used["watts"])
+
+    for group in groups.values():
+        lines = sorted(group["processes"].values(), key=lambda line: (line["memory"], line["cpu"]), reverse=True)
+        group["hidden"] = max(0, len(lines) - MACHINE_LINES)
+        group["processes"] = lines[:MACHINE_LINES]
+
+    return sorted(groups.values(), key=lambda group: group["memory"], reverse=True)
+
+
+def heaviest(groups: list[dict], count: int = 3) -> list[list]:
+    """The few groups worth keeping for a minute: the top of each column."""
+    chosen = {}
+    for column in ("memory", "cpu", "watts"):
+        for group in sorted(groups, key=lambda group: group[column] or 0, reverse=True)[:count]:
+            chosen[group["key"]] = [group["name"], group["kind"], group["memory"] // 2 ** 20,
+                                    round(group["cpu"]), round(group["watts"] or 0, 2)]
+
+    return list(chosen.values())
+
+
+def minute_point(samples: list[dict]) -> dict:
+    """One minute of history: the mean of its samples, and the heaviest groups
+    of the sample that held the most memory."""
+    def mean(column: str) -> float | None:
+        values = [sample[column] for sample in samples if sample[column] is not None]
+        return round(sum(values) / len(values), 2) if values else None
+
+    fullest = max(samples, key=lambda sample: sample["memory"])
+    return {"at": int(samples[0]["at"] // 60 * 60), "cpu": mean("cpu"), "memory": round(mean("memory") or 0),
+            "swap": mean("swap"), "watts": mean("watts"), "top": fullest["top"]}
+
+
+def load_machine() -> dict:
+    empty = {"version": MACHINE_VERSION, "points": [], "seen": {}}
+    try:
+        data = json.loads(MACHINE_PATH.read_text(encoding="utf-8"))
+        usable = data["version"] == MACHINE_VERSION
+        if not usable:
+            return empty
+
+        points = [point for point in data["points"] if point["at"] > time.time() - MACHINE_HISTORY]
+        seen = {int(pid): known for pid, known in data["seen"].items() if known["start"] and known["session"]}
+        return {"version": MACHINE_VERSION, "points": points, "seen": seen}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return empty
+
+
+def save_machine(points: list[dict], seen: dict) -> None:
+    temporary = MACHINE_PATH.with_name(MACHINE_PATH.name + ".tmp")
+    record = {"version": MACHINE_VERSION, "points": points, "seen": seen}
+    temporary.write_text(json.dumps(record, separators=(",", ":")), encoding="utf-8")
+    os.replace(temporary, MACHINE_PATH)
+
+
+def slow_readings(now: float) -> None:
+    """What costs a process to ask and changes slowly, refreshed twice a minute."""
+    due = now - _MACHINE["slowAt"] >= MACHINE_IDLE - 1
+    if not due:
+        return
+
+    _MACHINE["slowAt"] = now
+    _MACHINE["services"] = service_names()
+    _MACHINE["whole"] = whole_watts()
+    if _MACHINE["kinds"] is None:
+        _MACHINE["kinds"] = core_kinds()
+
+
+def sample_machine() -> None:
+    """One reading of everything. Only the sampler thread calls it."""
+    now = time.time()
+    slow_readings(now)
+    live = live_sessions()
+    table = machine_table()
+    ticks = core_ticks()
+    loads = core_loads(_MACHINE["ticks"], ticks)
+    _MACHINE["ticks"] = ticks
+
+    # The registry outlives a reboot, and a pid in it may now be anything.
+    sessions = {entry["pid"]: session for session, entry in live.items()
+                if entry["pid"] in table and is_claude(table[entry["pid"]]["command"])}
+    cards = {session: session_card(session, live) for session in sessions.values()}
+    seen = remember_owners(table, sessions, _MACHINE["seen"], cards)
+
+    before, span = _MACHINE["table"], now - _MACHINE["at"]
+    _MACHINE["table"], _MACHINE["at"], _MACHINE["seen"] = table, now, seen
+
+    # The first reading has nothing to compare with, and one from before a sleep
+    # would spread a minute of work over the whole night.
+    comparable = bool(before) and 0 < span < MACHINE_GAP
+    if not comparable:
+        return
+
+    # The same span as the processes, not the sidebar's last few seconds.
+    average = round(sum(loads) / len(loads), 1) if loads else None
+    totals = {**machine_totals(), "cores": [round(load) for load in loads], "cpu": average}
+    groups = machine_groups(before, table, span, sessions, _MACHINE["services"], seen, cards)
+    measured = None
+    for group in groups:
+        measured = add_known(measured, group["watts"])
+
+    # The kernel's own work, and whatever was born and died between two readings.
+    placed = sum(group["cpu"] for group in groups) / max(1, len(loads))
+    loose = max(0.0, (average or 0.0) - placed)
+
+    whole = _MACHINE["whole"]
+    with _MACHINE_LOCK:
+        _MACHINE["answer"] = {**totals, "at": now, "kinds": _MACHINE["kinds"], "watts": whole,
+                              "measuredWatts": measured, "loose": round(loose), "groups": groups}
+
+    record_sample({"at": now, "cpu": totals["cpu"], "memory": totals["memory"], "swap": totals["swap"],
+                   "watts": whole if whole is not None else measured, "top": heaviest(groups)})
+
+
+def record_sample(sample: dict) -> None:
+    """Samples gather until the minute turns, then become one point."""
+    pending = _MACHINE["pending"]
+    turned = pending and pending[0]["at"] // 60 != sample["at"] // 60
+    if turned:
+        with _MACHINE_LOCK:
+            oldest = sample["at"] - MACHINE_HISTORY
+            points = [point for point in _MACHINE["points"] if point["at"] > oldest]
+            _MACHINE["points"] = [*points, minute_point(pending)]
+
+        pending.clear()
+
+    pending.append(sample)
+    due = turned and sample["at"] - _MACHINE["savedAt"] >= MACHINE_SAVE_EVERY
+    if due:
+        _MACHINE["savedAt"] = sample["at"]
+        save_machine(_MACHINE["points"], _MACHINE["seen"])
+
+
+def machine_loop() -> None:
+    """Every half minute with nobody looking, every few seconds while the tab is
+    open. A failure is said once per kind and the next turn tries again."""
+    stored = load_machine()
+    with _MACHINE_LOCK:
+        _MACHINE["points"], _MACHINE["seen"] = stored["points"], stored["seen"]
+        _MACHINE["savedAt"] = time.time()
+
+    said = set()
+    while True:
+        try:
+            sample_machine()
+        except Exception as error:  # the thread must outlive one odd process
+            unheard = repr(error) not in said
+            if unheard:
+                said.add(repr(error))
+                print(f"pergula: machine reading failed — {error!r}", file=sys.stderr, flush=True)
+
+        watched = time.time() < _MACHINE["watchedUntil"]
+        first = _MACHINE["answer"] is None
+        _MACHINE_WAKE.wait(MACHINE_WATCHED if watched or first else MACHINE_IDLE)
+        _MACHINE_WAKE.clear()
+
+
+def machine_answer() -> dict:
+    """The last reading. Asking for it is what says the tab is open."""
+    asleep = time.time() >= _MACHINE["watchedUntil"]
+    _MACHINE["watchedUntil"] = time.time() + MACHINE_WATCH_FOR
+    if asleep:
+        _MACHINE_WAKE.set()
+
+    with _MACHINE_LOCK:
+        return {"supported": KERNEL is not None, "ready": _MACHINE["answer"] is not None,
+                **(_MACHINE["answer"] or {})}
+
+
+def machine_history(since: float) -> dict:
+    with _MACHINE_LOCK:
+        return {"points": [point for point in _MACHINE["points"] if point["at"] > since]}
+
+
 # SERVER
 
 
@@ -2462,6 +3084,23 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/work":
             self.send_ok(work_index())
+            return
+
+        if parsed.path == "/api/machine":
+            self.send_ok(machine_answer())
+            return
+
+        if parsed.path == "/api/machine/totals":
+            self.send_ok(machine_totals())
+            return
+
+        if parsed.path == "/api/machine/history":
+            try:
+                after = float((query.get("after") or ["0"])[0])
+            except ValueError:
+                after = 0.0
+
+            self.send_ok(machine_history(after))
             return
 
         if parsed.path == "/api/usage/status":
@@ -2813,11 +3452,12 @@ PAGE = r"""<!doctype html>
   /* ---- library ---- */
   /* The rail serves two lists. The tabs pick which; everything below them that
      belongs to only one view is marked and hidden by the body class. */
-  .tabs { display: flex; gap: 4px; margin-bottom: 10px; }
+  .tabs { display: flex; gap: 3px; margin-bottom: 10px; }
   .tabs button {
-    flex: 1; padding: 5px 0;
+    /* Each as wide as its word: five equal shares would clip the longest. */
+    flex: 1 1 auto; padding: 5px 3px; white-space: nowrap;
     background: none; border: 1px solid var(--line); border-radius: 8px;
-    color: var(--muted); font: inherit; font-size: 11.5px; cursor: pointer;
+    color: var(--muted); font: inherit; font-size: 11px; cursor: pointer;
   }
   .tabs button:hover { color: var(--heading); }
   .tabs button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--heading); }
@@ -3294,16 +3934,16 @@ PAGE = r"""<!doctype html>
     margin: 14px 0 6px; font-size: 10px; letter-spacing: .09em; text-transform: uppercase;
     color: var(--subtle); font-weight: 600;
   }
-  #workSide .repo {
+  #workSide .repo, #machineSide .repo {
     display: flex; align-items: center; gap: 8px; width: 100%;
     padding: 5px 9px; margin: 1px 0; text-align: left;
     background: none; border: 1px solid transparent; border-radius: 8px;
     color: var(--muted); font: inherit; font-size: 12.5px; cursor: pointer;
   }
-  #workSide .repo:hover { background: var(--panel); color: var(--body); }
-  #workSide .repo.on { background: var(--accent-soft); border-color: var(--accent); color: var(--heading); }
-  #workSide .repo .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #workSide .repo .count { flex: none; color: var(--subtle); font-size: 11px; }
+  #workSide .repo:hover, #machineSide .repo:hover { background: var(--panel); color: var(--body); }
+  #workSide .repo.on, #machineSide .repo.on { background: var(--accent-soft); border-color: var(--accent); color: var(--heading); }
+  #workSide .repo .name, #machineSide .repo .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #workSide .repo .count, #machineSide .repo .count { flex: none; color: var(--subtle); font-size: 11px; }
   body.work #work { display: block; flex: 1; min-height: 0; overflow-y: auto; }
   #work .body {
     max-width: 1100px; margin: 0 auto; padding: 18px 22px 10vh;
@@ -3372,6 +4012,75 @@ PAGE = r"""<!doctype html>
     font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted);
     border: 1px solid var(--line); border-radius: 6px;
   }
+  /* ---- machine ---- */
+  /* The fifth view, read-only: what is using this Mac, row by row. */
+  #rail .machine-only, #top .machine-only, #machine { display: none; }
+  body.machine #top .machine-only:not([hidden]) { display: block; }
+  #machinePause {
+    flex: none; padding: 4px 14px; background: none; border: 1px solid var(--line); border-radius: 8px;
+    color: var(--body); font: inherit; font-size: 12px; cursor: pointer;
+  }
+  #machinePause:hover { color: var(--heading); border-color: var(--subtle); }
+  #machinePause.on { background: var(--accent-soft); border-color: var(--accent); color: var(--heading); }
+  body.machine #rail .sessions-only, body.machine #tree, body.machine #favourites { display: none; }
+  body.machine #rail .machine-only { display: block; }
+  body.machine #scroller, body.machine #library { display: none; }
+  body.machine #top .swatch, body.machine #copySid, body.machine #copyResume { display: none; }
+  body.machine #machine { display: block; flex: 1; min-height: 0; overflow-y: auto; }
+  #machineSide { flex: 1; overflow-y: auto; padding: 10px 12px 24px; }
+  #machine .body {
+    max-width: 1100px; margin: 0 auto; padding: 18px 22px 10vh;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  #machine .empty { padding: 40px 14px; }
+  #machine .note { display: block; font-size: 12px; color: var(--muted); }
+  .cores { display: flex; gap: 12px; margin-top: 6px; }
+  .cores .cluster { flex: 1; min-width: 0; }
+  .cores .bars { display: flex; gap: 3px; height: 30px; }
+  .cores .bars > i { flex: 1; display: flex; align-items: flex-end; background: var(--panel-soft); border-radius: 2px; }
+  .cores .bars > i > i { width: 100%; background: var(--accent); border-radius: 2px; }
+  .mhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; color: var(--muted); }
+  .mpick { display: flex; gap: 4px; }
+  .mpick button {
+    padding: 3px 11px; background: none; border: 1px solid var(--line); border-radius: 8px;
+    color: var(--muted); font: inherit; font-size: 11.5px; cursor: pointer;
+  }
+  .mpick button:hover { color: var(--heading); }
+  .mpick button.on { background: var(--accent-soft); border-color: var(--accent); color: var(--heading); }
+  .mchart { margin-top: 8px; min-width: 0; overflow: hidden; }
+  .mchart .chart:focus-visible, .mrow:focus-visible, .mpick button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .chart path.trace { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .chart rect.gap { fill: var(--panel-soft); }
+  .chart circle.here { fill: var(--accent); }
+  .readout { min-height: 40px; margin-top: 6px; font-size: 12.5px; line-height: 20px; color: var(--body); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .mgroup { border-bottom: 1px solid var(--line); }
+  .mgroup:last-child { border-bottom: 0; }
+  .mrow {
+    display: grid; grid-template-columns: minmax(0, 1fr) 72px 138px 92px; align-items: center; gap: 12px;
+    width: 100%; padding: 9px 14px; background: none; border: 0; text-align: left;
+    color: var(--body); font: inherit; font-size: 13px; cursor: pointer;
+  }
+  .mrow.mfold { display: block; color: var(--muted); font-size: 12px; }
+  .mrow:hover { background: var(--panel-soft); }
+  .mrow .num, .mline .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .mrow .about { min-width: 0; }
+  .mrow .who-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+  .mrow .name { color: var(--heading); font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+  .mrow .share { display: block; height: 3px; max-width: 220px; margin-top: 5px; background: var(--code); border-radius: 2px; }
+  .mrow .share > i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
+  .chip.state { --status: var(--state-ready); color: var(--status); border-color: var(--status); }
+  .chip.state.working { --status: var(--state-working); }
+  .chip.state.waiting { --status: var(--state-waiting); }
+  .chip.state.needs-you { --status: var(--state-needs-you); }
+  .chip.state.error { --status: var(--state-error); }
+  .mlines { padding: 6px 14px 10px 28px; background: var(--code); }
+  .mline {
+    display: grid; grid-template-columns: minmax(0, 1fr) 92px 72px 56px 92px; gap: 12px;
+    padding: 3px 0; font-size: 12px; color: var(--muted);
+  }
+  .mline code { font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--body); overflow-wrap: anywhere; }
+  .rail-foot #gauge { font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
+  .rail-foot #gauge.alert { border-color: var(--state-needs-you); color: var(--state-needs-you); }
   .toast {
     position: fixed; left: 50%; bottom: 26px; z-index: 30; transform: translateX(-50%);
     max-width: calc(100vw - 28px); padding: 9px 16px;
@@ -3391,6 +4100,21 @@ PAGE = r"""<!doctype html>
     body.work #work { overflow: visible; }
     body.work #top .meta { padding-left: 0; white-space: normal; overflow-wrap: anywhere; }
     #work .body { padding: 14px; }
+    body.machine { display: block; overflow-y: auto; overflow-x: hidden; }
+    body.machine #rail { height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+    body.machine .rail-grip { display: none; }
+    body.machine #machineSide { flex: none; overflow: visible; padding-bottom: 12px; }
+    body.machine #pane { height: auto; }
+    body.machine #machine { overflow: visible; }
+    body.machine #top .meta { padding-left: 0; white-space: normal; overflow-wrap: anywhere; }
+    #machine .body { padding: 14px; }
+    #machine .stat { padding: 11px 12px; }
+    #machine .stat b { font-size: 17px; }
+    .mrow { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .mrow .about { grid-column: 1 / -1; }
+    .mrow .num:nth-child(2) { text-align: left; }
+    .mline { grid-template-columns: minmax(0, 1fr) 62px 44px; }
+    .mline .num:nth-child(2), .mline .num:nth-child(5) { display: none; }
     .wcard .chips { margin-left: 0; flex-basis: 100%; }
     .stats, .stats.three { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .rows .row.project { grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(0, 1fr)); }
@@ -3429,6 +4153,8 @@ PAGE = r"""<!doctype html>
       <button id="tabUsage" type="button" data-i18n="tabUsage"></button>
 
       <button id="tabWork" type="button" data-i18n="tabWork"></button>
+
+      <button id="tabMachine" type="button" data-i18n="tabMachine"></button>
     </div>
 
     <div class="scope usage-only" id="usageSpans">
@@ -3492,7 +4218,13 @@ PAGE = r"""<!doctype html>
 
   <nav id="workSide" class="work-only"></nav>
 
+  <nav id="machineSide" class="machine-only"></nav>
+
   <div class="rail-foot">
+    <div class="row">
+      <button id="gauge" type="button" hidden></button>
+    </div>
+
     <div class="row">
       <button id="awake" type="button"></button>
     </div>
@@ -3535,6 +4267,8 @@ PAGE = r"""<!doctype html>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>
       </button>
 
+      <button class="machine-only" id="machinePause" type="button" aria-pressed="false" hidden></button>
+
       <button class="iconbtn" id="copySid" type="button" data-i18n-aria="copyIdLabel">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <rect x="9" y="9" width="11" height="11" rx="2"/>
@@ -3562,6 +4296,8 @@ PAGE = r"""<!doctype html>
   <section id="usage"></section>
 
   <section id="work"></section>
+
+  <section id="machine"></section>
 
   <section id="library">
     <div class="empty" data-i18n="pickSnippet"></div>
@@ -3767,6 +4503,28 @@ const STRINGS = {
     noCalls: 'nenhuma chamada neste intervalo', noDataBefore: 'sem dados antes de {date}',
     noUsageYet: 'nada indexado ainda', noMilestones: 'nenhum marco',
     unitBillion: 'bi', unitMillion: 'mi', unitThousand: 'mil',
+    tabMachine: 'máquina', filterMachine: 'filtrar processo ou projeto',
+    machineCpu: 'cpu', machineMemory: 'memória', machineSwap: 'swap', machinePower: 'energia',
+    machineApps: 'aplicativos', machineServices: 'serviços', machineLeft: 'deixados para trás', machineSystem: 'sistema',
+    machineApp: 'aplicativo', machineService: 'serviço',
+    machineCores: '{n} núcleos · {p}', coresFast: '{n} rápidos', coresEfficient: '{n} eficientes',
+    machineFastShare: '{p} nos núcleos rápidos',
+    machineOf: '{used} de {size}', machineWhole: 'Mac inteiro',
+    machineMeasured: 'Mac inteiro · {w} nos processos medidos', machineOwn: 'só os processos medidos',
+    machineUnread: 'sem leitura',
+    pressureNormal: 'pressão normal', pressureHigh: 'pressão alta', pressureCritical: 'pressão crítica',
+    machineDay: 'últimas 24 horas', machineSortBy: 'ordenar por', machineGap: 'sem medição',
+    machineChart: '{what} nas últimas 24 horas · as setas percorrem os minutos',
+    machinePoint: 'aponte um minuto, ou foque o gráfico e use as setas',
+    machineNoHistory: 'o primeiro minuto ainda está sendo medido',
+    machineEnded: '{title} · a sessão terminou', machineHidden: '+ {n} outros processos',
+    machineDays: '{n}d', machineSmall: 'mostrar {n} pequenos e parados', machineFold: 'recolher os pequenos',
+    machineSum: 'a memória inclui a comprimida, então as linhas podem somar mais que a memória do Mac',
+    machineLoose: '{p} da cpu foi do kernel e de processos que terminaram entre duas leituras',
+    machineRead: 'lido às {t}', machineReading: 'medindo…', machineFailed: 'não foi possível ler a máquina',
+    machinePause: 'pausar', machineResume: 'retomar', machineFrozen: 'pausado · leitura das {t}',
+    machinePauseHint: 'congelar esta leitura', machineResumeHint: 'voltar a medir',
+    machineUnsupported: 'as medições só existem no macOS', gaugeHint: 'memória com {p} · abrir a máquina',
     tabWork: 'trabalho',
     filterWork: 'filtrar trabalho…', filterWorkLabel: 'filtrar trabalho',
     workActiveTitle: 'com uma sessão aberta num terminal',
@@ -3876,6 +4634,28 @@ const STRINGS = {
     noCalls: 'no calls in this range', noDataBefore: 'no data before {date}',
     noUsageYet: 'nothing indexed yet', noMilestones: 'no milestones',
     unitBillion: 'bn', unitMillion: 'm', unitThousand: 'k',
+    tabMachine: 'machine', filterMachine: 'filter process or project',
+    machineCpu: 'cpu', machineMemory: 'memory', machineSwap: 'swap', machinePower: 'power',
+    machineApps: 'apps', machineServices: 'services', machineLeft: 'left behind', machineSystem: 'system',
+    machineApp: 'app', machineService: 'service',
+    machineCores: '{n} cores · {p}', coresFast: '{n} fast', coresEfficient: '{n} efficient',
+    machineFastShare: '{p} on the fast cores',
+    machineOf: '{used} of {size}', machineWhole: 'whole Mac',
+    machineMeasured: 'whole Mac · {w} in measured processes', machineOwn: 'measured processes only',
+    machineUnread: 'not readable',
+    pressureNormal: 'pressure normal', pressureHigh: 'pressure high', pressureCritical: 'pressure critical',
+    machineDay: 'last 24 hours', machineSortBy: 'sort by', machineGap: 'not measured',
+    machineChart: '{what} over the last 24 hours · the arrow keys walk the minutes',
+    machinePoint: 'point at a minute, or focus the chart and use the arrows',
+    machineNoHistory: 'the first minute is still being measured',
+    machineEnded: '{title} · the session ended', machineHidden: '+ {n} other processes',
+    machineDays: '{n}d', machineSmall: 'show {n} small and idle', machineFold: 'fold the small ones',
+    machineSum: 'memory includes what is compressed, so the rows can add up to more than the Mac has',
+    machineLoose: '{p} of the cpu went to the kernel and to processes that ended between readings',
+    machineRead: 'read at {t}', machineReading: 'measuring…', machineFailed: 'could not read the machine',
+    machinePause: 'pause', machineResume: 'resume', machineFrozen: 'paused · reading from {t}',
+    machinePauseHint: 'hold this reading', machineResumeHint: 'go back to live readings',
+    machineUnsupported: 'the readings only exist on macOS', gaugeHint: 'memory {p} · open the machine tab',
     tabWork: 'work',
     filterWork: 'filter work…', filterWorkLabel: 'filter work',
     workActiveTitle: 'with a session open in a terminal',
@@ -4628,8 +5408,8 @@ function drawTree() {
     return;
   }
 
-  // The usage and work views have no tree, so cmd+1..9 has nothing to jump to.
-  if (view === 'usage' || view === 'work') {
+  // Only two views have a tree; in the others cmd+1..9 has nothing to jump to.
+  if (view !== 'sessions') {
     visibleRows = [];
     return;
   }
@@ -4742,6 +5522,7 @@ function paintLang() {
   langPt.classList.toggle('on', lang === 'pt');
   langEn.classList.toggle('on', lang === 'en');
   paintAwake();
+  paintGauge();
   paintFocus();
   paintView();
 }
@@ -4763,6 +5544,8 @@ function setLang(next) {
   draw();
   if (view === 'usage') drawUsage();
   if (view === 'work') drawWork();
+  machineBoxes = null;
+  drawMachine(true);
 }
 
 // KEEPING THE MAC AWAKE
@@ -4947,6 +5730,11 @@ function drawTop() {
 
   if (view === 'work') {
     drawWorkTop();
+    return;
+  }
+
+  if (view === 'machine') {
+    drawMachineTop();
     return;
   }
 
@@ -5352,12 +6140,15 @@ function paintView() {
   document.body.classList.toggle('library', view === 'library');
   document.body.classList.toggle('usage', view === 'usage');
   document.body.classList.toggle('work', view === 'work');
+  document.body.classList.toggle('machine', view === 'machine');
   tabSessions.classList.toggle('on', view === 'sessions');
   tabLibrary.classList.toggle('on', view === 'library');
   tabUsage.classList.toggle('on', view === 'usage');
   tabWork.classList.toggle('on', view === 'work');
+  tabMachine.classList.toggle('on', view === 'machine');
   filter.placeholder = t(view === 'library' ? 'filterSnippets' : 'filterPlaceholder');
   if (view === 'work') filter.placeholder = t('filterWork');
+  if (view === 'machine') filter.placeholder = t('filterMachine');
   filter.setAttribute('aria-label', view === 'work' ? t('filterWorkLabel') : filter.placeholder);
 }
 
@@ -5372,6 +6163,10 @@ function setView(next) {
   drawTree();
   if (view === 'usage') loadUsage();
   if (view === 'work') loadWork();
+  if (view === 'machine') {
+    drawMachine(true);
+    pollMachine();
+  }
 }
 
 function promote(text) {
@@ -6117,6 +6912,612 @@ window.addEventListener('resize', () => {
   if (charted) drawUsagePane();
 });
 
+// MACHINE
+
+const machinePane = document.getElementById('machine');
+const machineSide = document.getElementById('machineSide');
+const tabMachine = document.getElementById('tabMachine');
+const gauge = document.getElementById('gauge');
+const machinePause = document.getElementById('machinePause');
+
+const GIGABYTE = 1073741824;
+const MACHINE_KINDS = ['session', 'app', 'service', 'left', 'system'];
+const MACHINE_COLUMNS = ['memory', 'cpu', 'watts'];
+const MACHINE_METRICS = ['cpu', 'memory', 'swap', 'watts'];
+
+// Read-only. The server measures more often while this tab keeps asking, so
+// the asking stops the moment the tab or the window is out of sight.
+let machineData = null;
+let machineFailed = false;
+let machinePoints = [];
+let machineKind = '';
+let machineSort = 'memory';
+let machineMetric = 'memory';
+let machineAt = 0;
+let machineOrder = [];
+let machineTimer = null;
+let machineRun = 0;
+let machineBoxes = null;
+let machineSmall = false;
+let machinePaused = false;
+let machineTotals = null;
+const machineOpen = new Set();
+
+function machineKindLabel(kind) {
+  const labels = {
+    '': t('all'), session: t('tabSessions'), app: t('machineApps'), service: t('machineServices'),
+    left: t('machineLeft'), system: t('machineSystem'),
+  };
+  return labels[kind];
+}
+
+function machineKindChip(kind) {
+  const labels = {
+    session: t('colSession'), app: t('machineApp'), service: t('machineService'),
+    left: t('machineLeft'), system: t('machineSystem'),
+  };
+  return labels[kind];
+}
+
+function machineMetricLabel(metric) {
+  const labels = {
+    cpu: t('machineCpu'), memory: t('machineMemory'), swap: t('machineSwap'), watts: t('machinePower'),
+  };
+  return labels[metric];
+}
+
+function gigabytes(bytes) {
+  return number(bytes / GIGABYTE, 1) + ' GB';
+}
+
+function weight(bytes) {
+  return bytes >= GIGABYTE / 10 ? gigabytes(bytes) : number(bytes / 1048576) + ' MB';
+}
+
+function wattsLabel(value) {
+  const known = value !== null && value !== undefined;
+  return known ? number(value, 1) + ' W' : t('machineUnread');
+}
+
+function coresLabel(cpu) {
+  return cpu >= 10 ? t('machineCores', { n: number(cpu / 100, 1), p: percent(cpu) }) : percent(cpu);
+}
+
+function pressureLabel(level) {
+  if (level >= 4) return t('pressureCritical');
+  return level >= 2 ? t('pressureHigh') : t('pressureNormal');
+}
+
+function ageLabel(seconds) {
+  if (seconds >= 86400) return t('machineDays', { n: Math.floor(seconds / 86400) });
+  return seconds >= 3600 ? Math.floor(seconds / 3600) + 'h' : countdown(seconds);
+}
+
+// Dozens of idle helpers hold a few megabytes each. They stay folded until
+// asked for, or until the filters are what is asking.
+function isSmall(group) {
+  return group.memory < 100 * 1048576 && group.cpu < 5 && group.kind !== 'session' && group.kind !== 'left';
+}
+
+function clockLabel(seconds) {
+  return new Date(seconds * 1000).toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit' });
+}
+
+function machineVisible() {
+  return view === 'machine' && document.visibilityState === 'visible';
+}
+
+async function pollMachine() {
+  const run = ++machineRun;
+  clearTimeout(machineTimer);
+  if (machinePaused) return;
+  if (!machineVisible()) return;
+
+  try {
+    const last = machinePoints.length ? machinePoints[machinePoints.length - 1].at : 0;
+    const [now, history] = await Promise.all([
+      fetch('/api/machine').then((response) => response.json()),
+      fetch('/api/machine/history?after=' + last).then((response) => response.json()),
+    ]);
+    if (run !== machineRun) return;
+
+    machineData = now;
+    machineFailed = false;
+    const fresh = history.points.filter((point) => point.at > last);
+    const oldest = Date.now() / 1000 - 86400;
+    machinePoints = machinePoints.concat(fresh).filter((point) => point.at > oldest);
+    drawMachine(fresh.length > 0);
+  } catch (error) {
+    if (run !== machineRun) return;
+    machineFailed = true;
+    drawMachine(false);
+  }
+
+  const waiting = !machineData || !machineData.ready;
+  machineTimer = setTimeout(pollMachine, waiting ? 1000 : 3000);
+}
+
+function machineMatches(group, needle) {
+  if (!needle) return true;
+  const fields = [group.name, group.title, ...group.processes.map((line) => line.label)];
+  return fields.some((field) => (field || '').toLowerCase().includes(needle));
+}
+
+function machineGroups() {
+  const needle = filter.value.trim().toLowerCase();
+  const groups = ((machineData && machineData.groups) || [])
+    .filter((group) => (!machineKind || group.kind === machineKind) && machineMatches(group, needle));
+  groups.sort((one, other) => (other[machineSort] || 0) - (one[machineSort] || 0));
+
+  // A row must not slide away from under the pointer: while it is over the
+  // list the figures move and the order holds.
+  const pointing = !machinePaused && machineBoxes && machineBoxes.rows.matches(':hover');
+  if (pointing) {
+    const place = (group) => {
+      const index = machineOrder.indexOf(group.key);
+      return index < 0 ? machineOrder.length : index;
+    };
+    groups.sort((one, other) => place(one) - place(other));
+  }
+
+  machineOrder = groups.map((group) => group.key);
+  return groups;
+}
+
+function machineButton(label, on, act, key) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = label;
+  button.className = on ? 'on' : '';
+  button.setAttribute('aria-pressed', String(on));
+  button.dataset.key = key;
+  button.addEventListener('click', act);
+  return button;
+}
+
+function drawMachineTop() {
+  titleEl.textContent = t('tabMachine');
+  titleEl.title = '';
+  machinePause.hidden = !(machineData && machineData.ready);
+  machinePause.textContent = machinePaused ? t('machineResume') : t('machinePause');
+  machinePause.title = machinePaused ? t('machineResumeHint') : t('machinePauseHint');
+  machinePause.classList.toggle('on', machinePaused);
+  machinePause.setAttribute('aria-pressed', String(machinePaused));
+  if (machineFailed) {
+    metaEl.textContent = t('machineFailed');
+    return;
+  }
+
+  const ready = machineData && machineData.ready;
+  metaEl.textContent = ready ? t('machineRead', { t: clockLabel(machineData.at) }) : t('machineReading');
+  if (machinePaused) metaEl.textContent = t('machineFrozen', { t: clockLabel(machineData.at) });
+}
+
+function drawMachineSide() {
+  const groups = (machineData && machineData.groups) || [];
+  const focused = machineSide.contains(document.activeElement) ? document.activeElement.dataset.key : '';
+  machineSide.replaceChildren();
+  for (const kind of ['', ...MACHINE_KINDS]) {
+    const count = groups.filter((group) => !kind || group.kind === kind).length;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'repo' + (kind === machineKind ? ' on' : '');
+    button.dataset.key = kind || 'all';
+    button.append(textSpan('name', machineKindLabel(kind)), textSpan('count', String(count)));
+    button.addEventListener('click', () => {
+      machineKind = kind;
+      drawMachine(false);
+    });
+    machineSide.appendChild(button);
+    if (focused === button.dataset.key) button.focus();
+  }
+}
+
+function machineTile(label, value, note) {
+  const box = workStat(label, value);
+  if (note) box.appendChild(textSpan('note', note));
+  return box;
+}
+
+function coreBars() {
+  const box = document.createElement('div');
+  box.className = 'cores';
+  const kinds = machineData.kinds || [];
+  const cores = machineData.cores.map((load, index) => ({ load: load, kind: kinds[index] || '' }));
+  for (const kind of ['P', 'E', '']) {
+    const mine = cores.filter((core) => core.kind === kind);
+    if (!mine.length) continue;
+
+    const cluster = document.createElement('div');
+    cluster.className = 'cluster';
+    const bars = document.createElement('div');
+    bars.className = 'bars';
+    for (const core of mine) {
+      const bar = document.createElement('i');
+      const fill = document.createElement('i');
+      fill.style.height = Math.max(3, core.load) + '%';
+      bar.title = percent(core.load);
+      bar.appendChild(fill);
+      bars.appendChild(bar);
+    }
+    const names = { P: t('coresFast', { n: mine.length }), E: t('coresEfficient', { n: mine.length }) };
+    cluster.append(bars, textSpan('note', names[kind] || ''));
+    box.appendChild(cluster);
+  }
+  return box;
+}
+
+function drawMachineTiles() {
+  const data = machineData;
+  const measured = data.cpu !== null;
+  const cpu = machineTile(t('machineCpu'), measured ? percent(data.cpu) : t('machineUnread'));
+  if (measured) cpu.appendChild(coreBars());
+
+  const of = (used, size) => t('machineOf', { used: number(used / GIGABYTE, 1), size: gigabytes(size) });
+  const memory = machineTile(t('machineMemory'), of(data.memory, data.memorySize));
+  memory.appendChild(chip(pressureLabel(data.pressure), data.pressure >= 2 ? 'dirty' : ''));
+
+  const swapRead = data.swap !== null;
+  const swap = machineTile(t('machineSwap'), swapRead ? of(data.swap, data.swapSize) : t('machineUnread'),
+                           t('machineWhole'));
+
+  const whole = data.watts !== null;
+  const power = machineTile(t('machinePower'), wattsLabel(whole ? data.watts : data.measuredWatts),
+                            whole ? t('machineMeasured', { w: wattsLabel(data.measuredWatts) }) : t('machineOwn'));
+  machineBoxes.tiles.replaceChildren(cpu, memory, swap, power);
+}
+
+function metricValue(point) {
+  const value = point[machineMetric];
+  const missing = value === null || value === undefined;
+  if (missing) return null;
+
+  const inBytes = machineMetric === 'memory' || machineMetric === 'swap';
+  return inBytes ? value / GIGABYTE : value;
+}
+
+function metricLabel(value) {
+  if (machineMetric === 'cpu') return percent(value);
+  return number(value, 1) + (machineMetric === 'watts' ? ' W' : ' GB');
+}
+
+function metricCeiling() {
+  if (machineMetric === 'cpu') return 100;
+  if (machineMetric === 'memory') return machineData.memorySize / GIGABYTE;
+  const highest = Math.max(1, ...machinePoints.map((point) => metricValue(point) || 0));
+  const step = highest > 20 ? 10 : 2;
+  return Math.ceil(highest / step) * step;
+}
+
+function heaviestThen(point) {
+  const columns = { cpu: 3, watts: 4 };
+  const column = columns[machineMetric] || 2;
+  const show = (row) => {
+    if (column === 3) return percent(row[3]);
+    return column === 4 ? wattsLabel(row[4]) : weight(row[2] * 1048576);
+  };
+  return [...point.top].sort((one, other) => other[column] - one[column]).slice(0, 3)
+    .map((row) => row[0] + ' ' + show(row)).join('  ·  ');
+}
+
+function drawMachineReadout(place) {
+  const { readout, mark } = machineBoxes;
+  const point = machinePoints.find((item) => item.at === machineAt);
+  if (mark) mark.replaceChildren();
+  if (!point) {
+    readout.textContent = machinePoints.length ? t('machinePoint') : t('machineNoHistory');
+    return;
+  }
+
+  const value = metricValue(point);
+  readout.textContent = clockLabel(point.at) + '  ·  '
+    + (value === null ? t('machineUnread') : metricLabel(value)) + '  ·  ' + heaviestThen(point);
+  const markable = place && value !== null;
+  if (!markable) return;
+
+  const x = place.x(point.at);
+  mark.append(svgNode('line', { x1: x, x2: x, y1: place.top, y2: place.bottom, class: 'milestone' }),
+              svgNode('circle', { cx: x, cy: place.y(value), r: 4, class: 'here' }));
+}
+
+function drawMachineChart() {
+  const box = machineBoxes.chart;
+  const focused = box.contains(document.activeElement);
+  const width = Math.max(260, box.clientWidth);
+  const place = { left: 38, right: width - 8, top: 10, bottom: 140 };
+  const ceiling = metricCeiling();
+  const end = machinePaused ? machineData.at : Date.now() / 1000;
+  const first = machinePoints.length ? machinePoints[0].at : end;
+  const start = Math.max(end - 86400, Math.min(first, end - 3600));
+  place.x = (at) => place.left + (at - start) / (end - start) * (place.right - place.left);
+  place.y = (value) => place.bottom - Math.min(1, value / ceiling) * (place.bottom - place.top);
+
+  const svg = svgNode('svg', {
+    class: 'chart', width: width, height: 164, tabindex: 0, role: 'img',
+    'aria-label': t('machineChart', { what: machineMetricLabel(machineMetric) }),
+  });
+  for (const share of [0, 0.5, 1]) {
+    const y = place.y(ceiling * share);
+    svg.append(svgNode('line', { x1: place.left, x2: place.right, y1: y, y2: y, class: 'grid' }),
+               svgNode('text', { x: place.left - 7, y: y + 4, 'text-anchor': 'end' }, number(ceiling * share)));
+  }
+
+  const ticks = width < 520 ? 3 : 6;
+  for (let tick = 0; tick <= ticks; tick += 1) {
+    const at = start + (end - start) * tick / ticks;
+    const middle = tick === ticks ? 'end' : 'middle';
+    svg.appendChild(svgNode('text', {
+      x: place.x(at), y: 160, 'text-anchor': tick === 0 ? 'start' : middle,
+    }, clockLabel(at)));
+  }
+
+  let path = '';
+  let previous = null;
+  for (const point of machinePoints) {
+    const value = metricValue(point);
+    if (value === null) {
+      previous = null;
+      continue;
+    }
+
+    const gap = previous ? point.at - previous.at : 0;
+    if (gap > 1200) {
+      const from = place.x(previous.at);
+      const wide = place.x(point.at) - from;
+      svg.appendChild(svgNode('rect', { x: from, y: place.top, width: wide, height: place.bottom - place.top, class: 'gap' }));
+      if (wide > 90) {
+        svg.appendChild(svgNode('text', { x: from + wide / 2, y: 78, 'text-anchor': 'middle' }, t('machineGap')));
+      }
+    }
+
+    const joined = previous && gap <= 200;
+    path += (joined ? 'L' : 'M') + place.x(point.at).toFixed(1) + ' ' + place.y(value).toFixed(1);
+    // A minute on its own, between two gaps, is still a dot on the line.
+    if (!joined) path += 'h0.1';
+    previous = point;
+  }
+  svg.appendChild(svgNode('path', { d: path || 'M0 0', class: 'trace' }));
+
+  machineBoxes.mark = svgNode('g', {});
+  svg.appendChild(machineBoxes.mark);
+  const go = (at) => {
+    machineAt = at;
+    drawMachineReadout(place);
+  };
+  svg.addEventListener('pointermove', (event) => {
+    if (!machinePoints.length) return;
+    const ratio = (event.clientX - svg.getBoundingClientRect().left - place.left) / (place.right - place.left);
+    const at = start + ratio * (end - start);
+    const near = (point) => Math.abs(point.at - at);
+    go(machinePoints.reduce((best, point) => (near(point) < near(best) ? point : best)).at);
+  });
+  svg.addEventListener('pointerleave', () => go(0));
+  svg.addEventListener('keydown', (event) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    const usable = step && machinePoints.length;
+    if (!usable) return;
+
+    event.preventDefault();
+    const index = machinePoints.findIndex((point) => point.at === machineAt);
+    const from = index < 0 ? machinePoints.length : index;
+    const next = Math.min(machinePoints.length - 1, Math.max(0, from + step));
+    go(machinePoints[next].at);
+  });
+
+  box.replaceChildren(svg);
+  if (focused) svg.focus();
+  drawMachineReadout(place);
+}
+
+function drawMachineMetrics() {
+  const buttons = MACHINE_METRICS.map((metric) => machineButton(
+    machineMetricLabel(metric), metric === machineMetric, () => {
+      machineMetric = metric;
+      drawMachineMetrics();
+      drawMachineChart();
+    }, metric));
+  swapButtons(machineBoxes.metrics, buttons);
+}
+
+// Redrawing takes the focused button with it, so its twin gets the focus.
+function swapButtons(box, buttons) {
+  const key = box.contains(document.activeElement) ? document.activeElement.dataset.key : '';
+  box.replaceChildren(...buttons);
+  const twin = key && buttons.find((button) => button.dataset.key === key);
+  if (twin) twin.focus();
+}
+
+function machineLines(group) {
+  const box = document.createElement('div');
+  box.className = 'mlines';
+  for (const line of group.processes) {
+    const row = document.createElement('div');
+    row.className = 'mline';
+    const many = line.pids.length > 1;
+    const name = codeSpan(line.label + (many ? ' ×' + line.pids.length : ''));
+    name.title = 'pid ' + line.pids.join(', ');
+    row.append(name, textSpan('num', t('workAgo', { t: ageLabel(line.age) })),
+               textSpan('num', weight(line.memory)), textSpan('num', percent(line.cpu)),
+               textSpan('num', wattsLabel(line.watts)));
+    box.appendChild(row);
+  }
+  if (group.hidden) box.appendChild(textSpan('note', t('machineHidden', { n: group.hidden })));
+  return box;
+}
+
+function machineRow(group, share) {
+  const open = machineOpen.has(group.key);
+  const box = document.createElement('div');
+  box.className = 'mgroup';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'mrow';
+  button.dataset.key = group.key;
+  button.setAttribute('aria-expanded', String(open));
+
+  const who = document.createElement('span');
+  who.className = 'who-row';
+  who.append(textSpan('name', group.kind === 'system' ? t('machineSystem') : group.name),
+             chip(machineKindChip(group.kind)));
+  const state = group.kind === 'session' && group.state ? stateLabel(group.state) : '';
+  if (state) who.appendChild(chip(state, 'state ' + group.state.replace('_', '-')));
+  const ended = group.kind === 'left';
+  const title = ended ? t('machineEnded', { title: group.title || group.session }) : group.title;
+  const about = document.createElement('span');
+  about.className = 'about';
+  about.append(who, textSpan('note', title || ''));
+  const bar = document.createElement('i');
+  bar.className = 'share';
+  const fill = document.createElement('i');
+  fill.style.width = Math.max(0.5, Math.min(100, share * 100)) + '%';
+  bar.appendChild(fill);
+  about.appendChild(bar);
+
+  const fast = group.fast !== null && group.cpu >= 10;
+  const cpu = textSpan('num', coresLabel(group.cpu));
+  if (fast) cpu.title = t('machineFastShare', { p: percent(Math.min(100, 100 * group.fast / group.cpu)) });
+  button.append(about, textSpan('num', weight(group.memory)), cpu, textSpan('num', wattsLabel(group.watts)));
+  button.addEventListener('click', () => {
+    const closing = machineOpen.has(group.key);
+    if (closing) machineOpen.delete(group.key);
+    if (!closing) machineOpen.add(group.key);
+    drawMachineRows();
+  });
+  box.appendChild(button);
+  if (open) box.appendChild(machineLines(group));
+  return box;
+}
+
+function drawMachineRows() {
+  // Text being selected is text about to be copied.
+  const selection = window.getSelection();
+  const selecting = !selection.isCollapsed && machineBoxes.rows.contains(selection.anchorNode);
+  if (selecting) return;
+
+  swapButtons(machineBoxes.sorts, MACHINE_COLUMNS.map((column) => machineButton(
+    machineMetricLabel(column), column === machineSort, () => {
+      machineSort = column;
+      drawMachineRows();
+    }, column)));
+
+  const every = machineGroups();
+  const small = every.filter(isSmall).length;
+  const foldable = small > 0 && !machineKind && !filter.value.trim();
+  const groups = foldable && !machineSmall ? every.filter((group) => !isSmall(group)) : every;
+  const rows = machineBoxes.rows;
+  const key = rows.contains(document.activeElement) ? document.activeElement.dataset.key : '';
+  const most = Math.max(...groups.map((group) => group[machineSort] || 0), 0.001);
+  rows.replaceChildren(...groups.map((group) => machineRow(group, (group[machineSort] || 0) / most)));
+  if (foldable) {
+    const label = machineSmall ? t('machineFold') : t('machineSmall', { n: small });
+    const fold = machineButton(label, false, () => {
+      machineSmall = !machineSmall;
+      drawMachineRows();
+    }, 'small');
+    fold.className = 'mrow mfold';
+    rows.appendChild(fold);
+  }
+  const twin = key && [...rows.querySelectorAll('.mrow')].find((button) => button.dataset.key === key);
+  if (twin) twin.focus();
+  if (!groups.length) rows.appendChild(textSpan('empty', t('nothingFound')));
+
+  const loose = machineData.loose > 1 ? '  ·  ' + t('machineLoose', { p: percent(machineData.loose) }) : '';
+  machineBoxes.foot.textContent = t('machineSum') + loose;
+}
+
+function buildMachine() {
+  const make = (className) => {
+    const box = document.createElement('div');
+    box.className = className;
+    return box;
+  };
+  machineBoxes = {
+    tiles: make('stats'), metrics: make('mpick'), chart: make('mchart'), readout: make('readout'),
+    sorts: make('mpick'), rows: make('card mrows'), foot: make('note'), mark: null,
+  };
+  const card = make('card chartbox');
+  const chartHead = make('mhead');
+  chartHead.append(textSpan('', t('machineDay')), machineBoxes.metrics);
+  card.append(chartHead, machineBoxes.chart, machineBoxes.readout);
+  const sortHead = make('mhead');
+  sortHead.append(textSpan('', t('machineSortBy')), machineBoxes.sorts);
+  const body = make('body');
+  body.append(machineBoxes.tiles, card, sortHead, machineBoxes.rows, machineBoxes.foot);
+  machinePane.replaceChildren(body);
+}
+
+function drawMachine(charted) {
+  if (view !== 'machine') return;
+
+  drawMachineTop();
+  drawMachineSide();
+  const ready = machineData && machineData.ready;
+  if (!ready) {
+    machineBoxes = null;
+    const waiting = document.createElement('div');
+    waiting.className = 'body empty';
+    const unsupported = machineData && !machineData.supported;
+    waiting.textContent = unsupported ? t('machineUnsupported') : t('machineReading');
+    if (machineFailed) waiting.textContent = t('machineFailed');
+    machinePane.replaceChildren(waiting);
+    return;
+  }
+
+  const first = !machineBoxes;
+  if (first) buildMachine();
+  drawMachineTiles();
+  if (first) drawMachineMetrics();
+  if (first || charted) drawMachineChart();
+  drawMachineRows();
+}
+
+// The line in the sidebar, on every tab.
+function paintGauge() {
+  const known = machineTotals && machineTotals.supported && machineTotals.cpu !== null;
+  gauge.hidden = !known;
+  if (!known) return;
+
+  const swap = machineTotals.swap === null ? '' : ' · swap ' + gigabytes(machineTotals.swap);
+  gauge.textContent = 'cpu ' + percent(machineTotals.cpu) + ' · ram ' + gigabytes(machineTotals.memory) + swap;
+  gauge.title = t('gaugeHint', { p: pressureLabel(machineTotals.pressure) });
+  gauge.classList.toggle('alert', machineTotals.pressure >= 2);
+}
+
+async function pollGauge() {
+  if (document.visibilityState !== 'visible') return;
+
+  try {
+    const response = await fetch('/api/machine/totals');
+    machineTotals = await response.json();
+  } catch (error) {
+    machineTotals = null;
+  }
+  paintGauge();
+}
+
+// Paused, the page keeps the reading it has: sorting, filtering and opening
+// rows work on it, and an answer already on its way is dropped by the new run.
+// The sidebar line goes on, so what happens meanwhile still shows.
+function togglePause() {
+  machinePaused = !machinePaused;
+  drawMachineTop();
+  pollMachine();
+}
+
+machinePause.addEventListener('click', togglePause);
+tabMachine.addEventListener('click', () => setView('machine'));
+gauge.addEventListener('click', () => setView('machine'));
+
+document.addEventListener('visibilitychange', () => {
+  pollGauge();
+  pollMachine();
+});
+
+window.addEventListener('resize', () => {
+  const charted = view === 'machine' && machineBoxes;
+  if (charted) drawMachineChart();
+});
+
 // WORK
 
 const workPane = document.getElementById('work');
@@ -6725,6 +8126,7 @@ jump.addEventListener('click', () => {
 // the index poll would otherwise rebuild every card under the pointer.
 function filtered() {
   if (view === 'work') drawWork();
+  if (view === 'machine') drawMachine(false);
   drawTree();
 }
 
@@ -7128,6 +8530,8 @@ setInterval(tickAwake, 1000);
 // The countdown above is this page's own; a caffeinate a Claude session starts
 // is not, so the list is asked for again every half minute.
 setInterval(loadAwake, 30000);
+pollGauge();
+setInterval(pollGauge, 5000);
 </script>
 </body>
 </html>
@@ -7309,6 +8713,9 @@ def main() -> None:
     # The first pass reads every transcript and takes a while; the page shows
     # its progress and the reader never waits on it.
     threading.Thread(target=usage_loop, name="usage", daemon=True).start()
+
+    if KERNEL is not None:
+        threading.Thread(target=machine_loop, name="machine", daemon=True).start()
 
     started = time.time()
     index = build_index(Handler.scope)

@@ -96,6 +96,17 @@ its ancestors, listed for the button and never signalled. Claude Code's own
 `caffeinate -i -t 300` hangs straight off `claude`; one a session ran sits under
 a shell. That parent is the whole test, so keep it if you change the walk.
 
+**The machine tab reads private kernel fields.** `ProcessUsage` mirrors `struct
+rusage_info_v6`; the kernel writes all of it, so a field dropped from the list is
+memory overwritten, not a missing figure. Any reading may be None and the page
+leaves it out. Off macOS `KERNEL` is None, which is how CI runs. `core_ticks`
+must hand its page back with `vm_deallocate`, or the agent grows all day.
+
+Who owns a process is `owner_of`, and the start time next to each remembered pid
+is what tells a survivor from a stranger that got the same number. `make serve`
+runs a second sampler over the same history file as the agent, so the last one
+to save wins.
+
 **Transcripts only ever grow.** `parse_transcript` relies on that to parse
 incrementally from a saved byte offset. The offset bookkeeping fails silently, so
 change it only with the tests in front of you.

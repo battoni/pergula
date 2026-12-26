@@ -1875,11 +1875,11 @@ class WorkTab(unittest.TestCase):
         block = self.page[self.page.index("const STRINGS = {"):]
         self.en = block[block.index("en: {"):block.index("\n};")]
 
-    def test_work_is_the_last_tab(self):
+    def test_the_tabs_in_order(self):
         tabs = self.page[self.page.index('<div class="tabs">'):]
         tabs = tabs[:tabs.index("</div>")]
 
-        self.assertEqual(re.findall(r'id="(tab\w+)"', tabs), ["tabSessions", "tabLibrary", "tabUsage", "tabWork"])
+        self.assertEqual(re.findall(r'id="(tab\w+)"', tabs), ["tabSessions", "tabLibrary", "tabUsage", "tabWork", "tabMachine"])
 
     def test_the_pane_and_the_rail_have_their_own_blocks(self):
         self.assertIn('<section id="work"', self.page)
@@ -1937,6 +1937,213 @@ class WorkTab(unittest.TestCase):
             urllib.request.urlopen(request, timeout=10)
 
         self.assertEqual(caught.exception.code, 404)
+
+
+def process(ppid, command, start=1, cpu=0.0, memory=0, age=1000, joules=0.0):
+    return {"ppid": ppid, "command": command, "start": start, "cpu": cpu, "memory": memory,
+            "age": age, "fast": 0.0, "joules": joules}
+
+
+class MachineOwners(unittest.TestCase):
+    """Whose process it is. A wrong answer here looks exactly like a right one."""
+
+    def setUp(self):
+        self.table = {
+            10: process(1, "/Applications/Warp.app/Contents/MacOS/stable"),
+            11: process(10, "-zsh"),
+            12: process(11, "claude"),
+            13: process(12, "/bin/zsh -c make test", start=5),
+            14: process(13, "node /repo/node_modules/.bin/vite --port 6740", start=6),
+            20: process(1, "/opt/homebrew/opt/mysql/bin/mysqld --basedir=/opt"),
+            21: process(1, "/usr/libexec/something"),
+        }
+        self.sessions = {12: "abc"}
+
+    def owner(self, pid, sessions=None, services=None, seen=None):
+        live = self.sessions if sessions is None else sessions
+        return pergula.owner_of(self.table, pid, live, services or {}, seen or {})
+
+    def test_everything_under_a_session_is_the_sessions(self):
+        for pid in (12, 13, 14):
+            self.assertEqual(self.owner(pid), ("session", "abc"))
+
+    def test_the_terminal_around_it_stays_an_app(self):
+        self.assertEqual(self.owner(11), ("app", "Warp"))
+
+    def test_the_nearest_session_wins(self):
+        self.table[15] = process(13, "claude -p hello")
+        self.table[16] = process(15, "node inner")
+
+        self.assertEqual(self.owner(16, {12: "abc", 15: "inner"}), ("session", "inner"))
+
+    def test_a_launchd_job_is_a_service_by_its_label(self):
+        self.assertEqual(self.owner(20, services={20: "mysql@8.0"}), ("service", "mysql@8.0"))
+
+    def test_a_database_without_a_job_is_still_a_service(self):
+        self.assertEqual(self.owner(20), ("service", "mysqld"))
+
+    def test_the_rest_is_the_system(self):
+        self.assertEqual(self.owner(21), ("system", "system"))
+
+    def test_a_server_that_outlived_its_session_is_left_behind(self):
+        seen = pergula.remember_owners(self.table, self.sessions, {}, {})
+        del self.table[12], self.table[13]
+        self.table[14]["ppid"] = 1
+        seen = pergula.remember_owners(self.table, {}, seen, {})
+
+        self.assertEqual(self.owner(14, {}, seen=seen), ("left", "abc"))
+
+    def test_one_that_let_go_of_a_live_session_is_still_the_sessions(self):
+        seen = pergula.remember_owners(self.table, self.sessions, {}, {})
+        self.table[14]["ppid"] = 1
+
+        self.assertEqual(self.owner(14, seen=seen), ("session", "abc"))
+
+    def test_a_reused_pid_inherits_nothing(self):
+        seen = pergula.remember_owners(self.table, self.sessions, {}, {})
+        self.table[14] = process(1, "/usr/libexec/stranger", start=99)
+
+        self.assertEqual(self.owner(14, {}, seen=seen), ("system", "system"))
+        self.assertNotIn(14, pergula.remember_owners(self.table, {}, seen, {}))
+
+    def test_a_loop_in_the_table_ends(self):
+        self.table[30] = process(31, "a")
+        self.table[31] = process(30, "b")
+
+        self.assertEqual(self.owner(30), ("system", "system"))
+
+
+class MachineFigures(unittest.TestCase):
+    """The arithmetic between two readings."""
+
+    def test_the_rate_is_the_difference_over_the_span(self):
+        used = pergula.used_between(process(1, "a", cpu=10, joules=5), process(1, "a", cpu=13, joules=9), 2)
+
+        self.assertEqual((used["cpu"], used["watts"]), (150, 2))
+
+    def test_a_newborn_did_all_its_work_since(self):
+        self.assertEqual(pergula.used_between(None, process(1, "a", cpu=1, age=1), 2)["cpu"], 50)
+
+    def test_an_old_process_first_seen_now_did_not(self):
+        """A lifetime of work in one reading would be a spike nobody caused."""
+        self.assertEqual(pergula.used_between(None, process(1, "a", cpu=9000, age=9000), 2)["cpu"], 0)
+
+    def test_a_process_of_another_user_has_no_watts(self):
+        row = {**process(1, "a", start=0, cpu=2), "joules": None, "fast": None}
+        used = pergula.used_between({**row, "cpu": 1}, row, 1)
+
+        self.assertEqual((used["cpu"], used["watts"]), (100, None))
+
+    def test_the_groups_add_up_their_processes(self):
+        before = {2: process(1, "claude"), 3: process(2, "node vite")}
+        table = {2: process(1, "claude", cpu=1, memory=100), 3: process(2, "node vite", cpu=2, memory=50)}
+        groups = pergula.machine_groups(before, table, 1, {2: "s"}, {}, {}, {"s": {"project": "shop"}})
+
+        self.assertEqual([(g["name"], g["memory"], g["cpu"], g["count"]) for g in groups], [("shop", 150, 300, 2)])
+
+    def test_the_core_counters_wrap(self):
+        self.assertEqual(pergula.core_loads([(2 ** 32 - 10, 2 ** 32 - 20)], [(40, 80)]), [50.0])
+
+    def test_memory_used_leaves_the_file_cache_out(self):
+        listing = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                   "Pages purgeable:                 5.\nPages wired down:               10.\n"
+                   "File-backed pages:              900.\nAnonymous pages:                20.\n"
+                   "Pages occupied by compressor:    7.\n")
+
+        self.assertEqual(pergula.memory_used(listing), 32 * 16384)
+        self.assertEqual(pergula.memory_used(""), 0)
+
+    def test_the_clock_of_ps(self):
+        self.assertEqual(pergula.clock_seconds("1:02.50"), 62.5)
+        self.assertEqual(pergula.clock_seconds("1-02:00:01"), 93601)
+
+    def test_an_absurd_load_is_no_reading(self):
+        for text, expected in (('"SystemLoad"=22120', 22.12), ('"SystemLoad"=18446744073709550000', None), ("", None)):
+            with unittest.mock.patch.object(pergula, "output_of", return_value=text):
+                self.assertEqual(pergula.whole_watts(), expected)
+
+    def test_a_label_never_carries_an_argument_that_could_be_a_secret(self):
+        labels = {
+            "node /r/node_modules/.bin/vite --port 6740 --token s3cret": "node vite :6740",
+            "node --require /r/hook.cjs /r/vitest run": "node vitest",
+            "/bin/zsh -c export KEY=s3cret; run": "zsh",
+            "php -r echo('s3cret');": "php",
+            "mysqld --password=s3cret": "mysqld",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --type=x": "Google Chrome",
+        }
+        for command, label in labels.items():
+            self.assertEqual(pergula.process_label(command), label)
+
+
+class MachineHistory(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(tempfile.mkdtemp()) / "machine.json"
+        for name, value in (("MACHINE_PATH", self.path), ("_MACHINE", {**pergula._MACHINE, "points": [], "pending": []})):
+            patch = unittest.mock.patch.object(pergula, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    @staticmethod
+    def sample(at, cpu=10, memory=5):
+        return {"at": at, "cpu": cpu, "memory": memory, "swap": None, "watts": None, "top": [["a", "app", memory, cpu, 0]]}
+
+    def test_a_minute_becomes_one_point_when_it_turns(self):
+        start = time.time() // 60 * 60
+        for at, cpu in ((start, 10), (start + 30, 30), (start + 60, 90)):
+            pergula.record_sample(self.sample(at, cpu))
+
+        points = pergula.machine_history(0)["points"]
+        self.assertEqual([(point["at"], point["cpu"], point["swap"]) for point in points], [(start, 20, None)])
+        self.assertEqual(pergula.machine_history(start)["points"], [])
+
+    def test_a_restart_keeps_the_day_and_drops_what_is_older(self):
+        now = time.time()
+        pergula.save_machine([{"at": now - 90000}, {"at": now - 60}], {7: {"start": 3, "session": "s"}})
+        stored = pergula.load_machine()
+
+        self.assertEqual(len(stored["points"]), 1)
+        self.assertEqual(stored["seen"], {7: {"start": 3, "session": "s"}})
+
+    def test_a_broken_file_reads_as_empty(self):
+        for text in ("{half", "[]", '{"version": 1, "points": [3], "seen": {}}'):
+            self.path.write_text(text)
+            self.assertEqual(pergula.load_machine()["points"], [])
+
+
+class MachineTab(unittest.TestCase):
+    def setUp(self):
+        start = pergula.PAGE.index("// MACHINE\n")
+        self.script = pergula.PAGE[start:pergula.PAGE.index("// WORK\n", start)]
+
+    def test_it_only_reads(self):
+        self.assertNotIn("method:", self.script)
+
+    def test_it_stops_asking_when_out_of_sight(self):
+        """The asking is what makes the server measure every three seconds."""
+        self.assertIn("if (!machineVisible()) return;", self.script)
+
+    def test_paused_it_neither_asks_nor_takes_a_late_answer(self):
+        poll = self.script[self.script.index("async function pollMachine"):]
+        poll = poll[:poll.index("await")]
+
+        self.assertLess(poll.index("++machineRun"), poll.index("if (machinePaused) return;"))
+
+    def test_the_struct_is_as_long_as_the_kernels(self):
+        self.assertEqual(pergula.ctypes.sizeof(pergula.ProcessUsage), 16 + 8 * (47 + 9))
+
+    @unittest.skipUnless(pergula.KERNEL, "macOS only")
+    def test_this_process_can_be_read(self):
+        usage = pergula.process_usage(os.getpid())
+
+        self.assertGreater(usage["memory"], 2 ** 20)
+        self.assertGreater(usage["cpu"], 0)
+        self.assertIsNone(pergula.process_usage(1))
+
+    def test_without_a_kernel_the_answers_are_empty_not_errors(self):
+        with unittest.mock.patch.object(pergula, "KERNEL", None), \
+                unittest.mock.patch.dict(pergula._TOTALS, {"answer": None, "ticks": []}):
+            self.assertFalse(pergula.machine_totals()["supported"])
+            self.assertFalse(pergula.machine_answer()["supported"])
 
 
 if __name__ == "__main__":
