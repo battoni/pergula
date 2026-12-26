@@ -105,7 +105,9 @@ worktree under `<repo>/.claude/worktrees/<name>` joins its repository's group
 instead of opening one of its own, so every piece of work on a project sits
 together. Sessions carry the name and the colour
 you gave them with `/rename` and `/color`, because the CLI writes both into the
-transcript. **active** sessions are the ones with a Claude process open in a
+transcript. An active session with no `/rename` takes the name its terminal tab
+shows, the one the tab-status hooks give it, without the project prefix the group
+already says. **active** sessions are the ones with a Claude process open in a
 terminal right now — read from the CLI's own per-pid registry in `~/.claude/sessions`, not
 guessed from the process table.
 
