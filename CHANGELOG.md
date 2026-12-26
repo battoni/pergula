@@ -35,6 +35,9 @@ Notable changes to pergula. Newest first.
 
 ### Fixed
 
+- **The awake button works on Linux.** It ran `caffeinate`, which only macOS has,
+  and the page hid the error, so choosing the hours did nothing. Linux now uses
+  `systemd-inhibit`, and a hold that cannot start says so on the page.
 - **Writes are accepted from pergula's own page only.** Any site open in the
   browser could post to `127.0.0.1` and rename a project or delete a snippet.
   Every write now checks `Host`, `Origin` and the content type.

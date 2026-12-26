@@ -292,7 +292,7 @@ It reads every 30 seconds, about half a percent of one core on an M1, and every 
 seconds while the tab is open and not paused. The history is one point a minute
 in `~/.claude/pergula-machine.json`, dropped after a day.
 
-## Keeping the Mac awake
+## Keeping the computer awake
 
 An agent left working stops when the machine sleeps, which is a poor way to find
 out that it was never finished. The button at the bottom of the sidebar holds
@@ -301,7 +301,8 @@ while it does.
 
 <img src="docs/awake.svg" alt="keep awake, two hours: the countdown runs in the sidebar while the agent finishes its work" width="760">
 
-It is `caffeinate -disu -t` and nothing more — the tool that ships with macOS.
+On a Mac it is `caffeinate -disu -t` and nothing more — the tool that ships with
+macOS. On Linux it is `systemd-inhibit`, which holds off sleep but not the screen.
 The `-i` is the one that matters: it holds off the idle sleep that would stop the
 agents. The `-d` keeps the display up as well, which is what makes it visible
 that something is holding the machine.
@@ -316,7 +317,7 @@ the button turns red. The list is refreshed every thirty seconds and is
 read-only: pergula never stops a process it did not start. Claude Code's own
 five-minute `caffeinate -i -t 300`, which it runs while it works, is left out.
 
-Clicking it again lets the Mac sleep. So does the deadline running out, and so
+Clicking it again lets the computer sleep. So does the deadline running out, and so
 does `make deploy`, which restarts the agent and takes the child process with it.
 There is no way to leave it on by accident and no way to leave it on forever.
 

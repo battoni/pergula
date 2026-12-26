@@ -98,13 +98,14 @@ AGENT_STATE_PATH = Path.home() / ".claude" / "tab-status" / "sessions"
 AGENT_STATES = {"working", "needs_you", "ready", "error", "waiting"}
 SESSION_ID = re.compile(r"[\w-]+")
 
-# Holding the Mac awake. An agent left working stops when the machine sleeps,
+# Holding the computer awake. An agent left working stops when the machine sleeps,
 # so the reader that is open anyway can keep it up for a few hours. The child
 # process is the truth; the file only exists so a restart can find the orphan
 # it left behind and clear the deadline the page would otherwise still show.
 CAFFEINE_PATH = Path.home() / ".claude" / "pergula-caffeine.json"
 CAFFEINE_HOURS = (1, 2, 4, 8)
 CAFFEINE_LIMIT = 12
+CAFFEINE_TOOLS = ("caffeinate", "systemd-inhibit")
 
 # Usage: what every response cost, summed by the hour, project, session, model
 # and main agent or subagent. The CLI deletes transcripts after thirty days, so
@@ -573,10 +574,10 @@ def save_caffeine(until: float, pid: int) -> None:
 def owns_pid(pid: int) -> bool:
     """A pid outlives the process that held it, so ask what answers to this one
     before signalling it. Killing a stranger to tidy up would be worse than
-    leaving a stray `caffeinate` running."""
+    leaving a stray hold running."""
     probe = subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
                            capture_output=True, text=True)
-    return probe.stdout.strip().endswith("caffeinate")
+    return probe.stdout.strip().endswith(CAFFEINE_TOOLS)
 
 
 def caffeine_reading() -> dict:
@@ -610,19 +611,35 @@ def caffeine_state() -> dict:
     return {**reading, "claude": claude_caffeines()}
 
 
+def caffeine_command(seconds: int) -> list[str]:
+    """What holds sleep off for that long. Both commands end on their own."""
+    if sys.platform.startswith("linux"):
+        return ["systemd-inhibit", "--what=idle:sleep", "--who=Pergula",
+                "--why=Keep awake", "--mode=block", "sleep", str(seconds)]
+
+    # -d holds the display, -i the idle sleep, -s the system sleep on mains
+    # and -u says a user is present. Without -i the Mac sleeps anyway and
+    # the agents stop with it, which is the whole point of the button.
+    return ["caffeinate", "-disu", "-t", str(seconds)]
+
+
 def start_caffeine(hours: float) -> dict:
+    """`failed` is there only when the command could not be started, so the page
+    can say so instead of leaving a button that seems to do nothing."""
     seconds = int(max(0.25, min(hours, CAFFEINE_LIMIT)) * 3600)
     with _CAFFEINE_LOCK:
         drop_caffeine()
 
-        # -d holds the display, -i the idle sleep, -s the system sleep on mains
-        # and -u says a user is present. Without -i the Mac sleeps anyway and
-        # the agents stop with it, which is the whole point of the button.
-        _CAFFEINE["child"] = subprocess.Popen(
-            ["caffeinate", "-disu", "-t", str(seconds)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            _CAFFEINE["child"] = subprocess.Popen(
+                caffeine_command(seconds),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            save_caffeine(0.0, 0)
+            return {**caffeine_reading(), "failed": True}
+
         _CAFFEINE["until"] = time.time() + seconds
         save_caffeine(_CAFFEINE["until"], _CAFFEINE["child"].pid)
 
@@ -4748,7 +4765,8 @@ const STRINGS = {
     noSnippets: 'nenhum snippet ainda',
     saveSnippet: 'guardar', savedSnippet: 'guardado',
     palettePlaceholder: 'copiar um snippet… (enter copia)',
-    keepAwake: 'manter acordado', keepAwakeHint: 'impedir o Mac de dormir',
+    keepAwake: 'manter acordado', keepAwakeHint: 'impedir o computador de dormir',
+    awakeFailed: 'não foi possível manter o computador acordado',
     awakeFor: 'acordado · {time}', stopAwake: 'deixar dormir',
     claudeAwake: 'acordado pelo Claude · {count}', claudeMore: '+{count} Claude',
     claudeLine: '{cwd} · {age} · {limit} · pid {pid}', claudeNoLimit: 'sem limite',
@@ -4888,7 +4906,8 @@ const STRINGS = {
     noSnippets: 'no snippets yet',
     saveSnippet: 'keep', savedSnippet: 'kept',
     palettePlaceholder: 'copy a snippet… (enter copies)',
-    keepAwake: 'keep awake', keepAwakeHint: 'hold off sleep on this Mac',
+    keepAwake: 'keep awake', keepAwakeHint: 'hold off sleep on this computer',
+    awakeFailed: 'could not keep the computer awake',
     awakeFor: 'awake · {time}', stopAwake: 'let it sleep',
     claudeAwake: 'awake by Claude · {count}', claudeMore: '+{count} Claude',
     claudeLine: '{cwd} · {age} · {limit} · pid {pid}', claudeNoLimit: 'no limit',
@@ -5836,7 +5855,7 @@ function setLang(next) {
   drawMachine(true);
 }
 
-// KEEPING THE MAC AWAKE
+// KEEPING THE COMPUTER AWAKE
 
 function countdown(seconds) {
   const whole = Math.ceil(seconds / 60);
@@ -5923,6 +5942,7 @@ function onAwake(state) {
   claudeHolds = state.claude || [];
   drawAwakeHours(state.hours || []);
   paintAwake();
+  if (state.failed) toast(t('awakeFailed'));
 }
 
 function sendAwake(hours) {
@@ -5931,7 +5951,7 @@ function sendAwake(hours) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hours: hours }),
-  }).then((response) => response.json()).then(onAwake).catch(() => null);
+  }).then((response) => response.json()).then(onAwake).catch(() => toast(t('awakeFailed')));
 }
 
 async function loadAwake() {

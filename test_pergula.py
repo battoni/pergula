@@ -1447,12 +1447,38 @@ class Caffeine(unittest.TestCase):
 
         self.assertAlmostEqual(state["until"] - time.time(), 2 * 3600, delta=5)
 
-    def test_starting_passes_the_flags_that_actually_hold_sleep(self):
-        with unittest.mock.patch.object(pergula.subprocess, "Popen",
-                                        side_effect=lambda *a, **k: self.fake_popen()) as spawn:
-            pergula.start_caffeine(1)
+    def spawned_on(self, platform):
+        with unittest.mock.patch.object(pergula.sys, "platform", platform):
+            with unittest.mock.patch.object(pergula.subprocess, "Popen",
+                                            side_effect=lambda *a, **k: self.fake_popen()) as spawn:
+                pergula.start_caffeine(1)
 
-        self.assertEqual(spawn.call_args.args[0], ["caffeinate", "-disu", "-t", "3600"])
+        return spawn.call_args.args[0]
+
+    def test_starting_passes_the_flags_that_actually_hold_sleep(self):
+        self.assertEqual(self.spawned_on("darwin"), ["caffeinate", "-disu", "-t", "3600"])
+
+    def test_linux_holds_sleep_with_its_own_command(self):
+        command = self.spawned_on("linux")
+
+        self.assertEqual(command[0], "systemd-inhibit")
+        self.assertIn("--what=idle:sleep", command)
+        self.assertEqual(command[-2:], ["sleep", "3600"])
+
+    def test_a_missing_command_is_reported_and_nothing_is_counted_down(self):
+        self.start(1)
+        with unittest.mock.patch.object(pergula.subprocess, "Popen", side_effect=FileNotFoundError):
+            state = pergula.start_caffeine(2)
+
+        self.assertTrue(state["failed"])
+        self.assertEqual(state["until"], 0)
+        self.assertEqual(json.loads(pergula.CAFFEINE_PATH.read_text()), {"until": 0, "pid": 0})
+
+    def test_the_command_of_either_system_is_recognised_as_ours(self):
+        for name, ours in (("/usr/bin/caffeinate", True), ("systemd-inhibit", True), ("python3", False)):
+            with unittest.mock.patch.object(pergula.subprocess, "run",
+                                            return_value=unittest.mock.Mock(stdout=name + "\n")):
+                self.assertEqual(pergula.owns_pid(4242), ours, name)
 
     def test_a_second_start_ends_the_first(self):
         self.start(1)
