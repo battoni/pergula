@@ -127,3 +127,8 @@ it did, including the two attempts that were abandoned.
 The short version of that history: a brand survey produces **adjectives**, and a
 mark needs a **noun**. Twenty-six marks were drawn from geometry and all were
 rejected; the one that survived was born from a named idea.
+
+<!-- claude-reflect: learned rules (saved from the band; edit freely) -->
+## Learned rules
+- When opening a PR in this repo, update the README so users learn about the new feature.
+<!-- end claude-reflect -->
