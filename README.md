@@ -221,6 +221,26 @@ one repository from the sidebar. In the sessions list, a session that ran inside
 a worktree sits in its repository's group and carries a `⎇ <worktree>` badge,
 left out when the session's title already names the worktree.
 
+## Machine
+
+What is using the Mac, in the terms you work in: one row per Claude session,
+app and service, with CPU in cores, memory, and power in watts. A row opens to
+its processes. The line in the sidebar footer keeps the totals in sight from
+every tab.
+
+- **A session's row is everything it started**, however deep: tests, dev
+  servers, headless browsers.
+- **Left behind** is what kept running after its session ended. pergula has to
+  have seen the two together, so what was orphaned before it started is listed
+  as a service or under the system.
+- **The last 24 hours** are kept at one point a minute, in
+  `~/.claude/pergula-machine.json`. Point at a minute to see what was heaviest.
+
+It reads every 30 seconds, and every 3 while the tab is open. No sudo: a
+process of another user shows its CPU and its memory without the compressed
+part, and no watts. macOS has no simple swap figure per process, so swap is for
+the whole Mac. Power for the whole Mac needs one with a battery.
+
 ## Keeping the Mac awake
 
 An agent left working stops when the machine sleeps, which is a poor way to find

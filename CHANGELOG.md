@@ -6,6 +6,15 @@ Notable changes to pergula. Newest first.
 
 ### Added
 
+- **The machine tab.** What is using this Mac, by Claude session, app and
+  service: CPU in cores, memory with what is compressed, and power in watts,
+  read from the kernel without sudo. A row opens to its processes. Swap and
+  memory pressure are for the whole Mac. A process that outlives the session
+  that started it is listed as left behind, under that session's name. The last
+  24 hours are kept at one point a minute in `~/.claude/pergula-machine.json`,
+  and pointing at a minute names what was heaviest then. The sidebar footer
+  carries `cpu · ram · swap` on every tab. Read-only for now.
+
 - **The awake button sees what Claude sessions left running.** On 14/11/2026
   an away run started a bare `caffeinate -dims` and the Mac stayed awake for 51
   hours while the button read `keep awake`. `/api/caffeine` now also lists every
