@@ -1447,12 +1447,38 @@ class Caffeine(unittest.TestCase):
 
         self.assertAlmostEqual(state["until"] - time.time(), 2 * 3600, delta=5)
 
-    def test_starting_passes_the_flags_that_actually_hold_sleep(self):
-        with unittest.mock.patch.object(pergula.subprocess, "Popen",
-                                        side_effect=lambda *a, **k: self.fake_popen()) as spawn:
-            pergula.start_caffeine(1)
+    def spawned_on(self, platform):
+        with unittest.mock.patch.object(pergula.sys, "platform", platform):
+            with unittest.mock.patch.object(pergula.subprocess, "Popen",
+                                            side_effect=lambda *a, **k: self.fake_popen()) as spawn:
+                pergula.start_caffeine(1)
 
-        self.assertEqual(spawn.call_args.args[0], ["caffeinate", "-disu", "-t", "3600"])
+        return spawn.call_args.args[0]
+
+    def test_starting_passes_the_flags_that_actually_hold_sleep(self):
+        self.assertEqual(self.spawned_on("darwin"), ["caffeinate", "-disu", "-t", "3600"])
+
+    def test_linux_holds_sleep_with_its_own_command(self):
+        command = self.spawned_on("linux")
+
+        self.assertEqual(command[0], "systemd-inhibit")
+        self.assertIn("--what=idle:sleep", command)
+        self.assertEqual(command[-2:], ["sleep", "3600"])
+
+    def test_a_missing_command_is_reported_and_nothing_is_counted_down(self):
+        self.start(1)
+        with unittest.mock.patch.object(pergula.subprocess, "Popen", side_effect=FileNotFoundError):
+            state = pergula.start_caffeine(2)
+
+        self.assertTrue(state["failed"])
+        self.assertEqual(state["until"], 0)
+        self.assertEqual(json.loads(pergula.CAFFEINE_PATH.read_text()), {"until": 0, "pid": 0})
+
+    def test_the_command_of_either_system_is_recognised_as_ours(self):
+        for name, ours in (("/usr/bin/caffeinate", True), ("systemd-inhibit", True), ("python3", False)):
+            with unittest.mock.patch.object(pergula.subprocess, "run",
+                                            return_value=unittest.mock.Mock(stdout=name + "\n")):
+                self.assertEqual(pergula.owns_pid(4242), ours, name)
 
     def test_a_second_start_ends_the_first(self):
         self.start(1)
@@ -1532,6 +1558,65 @@ class Caffeine(unittest.TestCase):
         pergula.adopt_caffeine()
 
         self.assertEqual(pergula.CAFFEINE_PATH.read_text(), "{{{")
+
+
+class LoginService(unittest.TestCase):
+    """launchd on macOS, a systemd user service on Linux. Neither is touched
+    here: what matters is that each system is only ever asked its own."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.asked = []
+        for name, value in (("SERVICE_PATH", self.home / "systemd" / "pergula.service"),
+                            ("AGENT_PLIST", self.home / "agents" / "pergula.plist"),
+                            ("AGENT_LOG", self.home / "logs" / "pergula.log"),
+                            ("probe", lambda _port: bool(self.asked[1:])),
+                            ("print", lambda *_a: None)):
+            patcher = unittest.mock.patch.object(pergula, name, value, create=name == "print")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def on(self, platform, action, *arguments):
+        def run(command, **_options):
+            self.asked.append(command)
+            return unittest.mock.Mock(returncode=0, stdout="", stderr="")
+
+        with unittest.mock.patch.object(pergula.sys, "platform", platform):
+            with unittest.mock.patch.object(pergula.subprocess, "run", side_effect=run):
+                action(*arguments)
+
+        return {command[0] for command in self.asked}
+
+    def test_linux_installs_a_user_service_on_the_port_asked_for(self):
+        self.assertEqual(self.on("linux", pergula.install_agent, 7400), {"systemctl"})
+
+        self.assertIn("--serve --port 7400", pergula.SERVICE_PATH.read_text())
+        self.assertFalse(pergula.AGENT_PLIST.exists())
+        self.assertEqual([command[2] for command in self.asked],
+                         ["is-active", "daemon-reload", "enable", "restart"])
+
+    def test_the_mac_still_installs_a_launch_agent(self):
+        self.assertEqual(self.on("darwin", pergula.install_agent, 7400), {"launchctl"})
+
+        self.assertTrue(pergula.AGENT_PLIST.exists())
+        self.assertFalse(pergula.SERVICE_PATH.exists())
+        self.assertEqual([command[1] for command in self.asked], ["print", "bootout", "bootstrap"])
+
+    def test_uninstalling_on_linux_removes_the_unit(self):
+        self.on("linux", pergula.install_agent, 7400)
+        self.on("linux", pergula.uninstall_agent)
+
+        self.assertFalse(pergula.SERVICE_PATH.exists())
+        self.assertIn(["systemctl", "--user", "disable", "--now", "pergula.service"], self.asked)
+
+    def test_each_system_opens_the_window_its_own_way(self):
+        for platform, opener in (("linux", "google-chrome"), ("darwin", "open")):
+            with unittest.mock.patch.object(pergula.sys, "platform", platform), \
+                    unittest.mock.patch.object(pergula.shutil, "which", return_value="/usr/bin/x"), \
+                    unittest.mock.patch.object(pergula.subprocess, "Popen") as spawn:
+                pergula.open_window("http://127.0.0.1:7373")
+
+            self.assertEqual(spawn.call_args.args[0][0], opener)
 
 
 class ClaudeCaffeines(unittest.TestCase):
@@ -1662,10 +1747,12 @@ esac
     @classmethod
     def build_repository(self):
         origin = self.dir / "origin.git"
-        self.git("init", "-q", "--bare", "-b", "main", str(origin), where=self.dir)
+        self.git("init", "-q", "--bare", str(origin), where=self.dir)
+        self.git("symbolic-ref", "HEAD", "refs/heads/main", where=origin)
         self.repo = self.dir / "proj"
         self.repo.mkdir()
-        self.git("init", "-q", "-b", "main", where=self.repo)
+        self.git("init", "-q", where=self.repo)
+        self.git("symbolic-ref", "HEAD", "refs/heads/main", where=self.repo)
         (self.repo / ".gitignore").write_text(".worktree.json\n.claude/worktrees/\n")
         (self.repo / "Makefile").write_text("wt-down: ## tear a worktree down\n\t@true\n")
         self.git("add", ".", where=self.repo)

@@ -33,6 +33,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -98,13 +99,14 @@ AGENT_STATE_PATH = Path.home() / ".claude" / "tab-status" / "sessions"
 AGENT_STATES = {"working", "needs_you", "ready", "error", "waiting"}
 SESSION_ID = re.compile(r"[\w-]+")
 
-# Holding the Mac awake. An agent left working stops when the machine sleeps,
+# Holding the computer awake. An agent left working stops when the machine sleeps,
 # so the reader that is open anyway can keep it up for a few hours. The child
 # process is the truth; the file only exists so a restart can find the orphan
 # it left behind and clear the deadline the page would otherwise still show.
 CAFFEINE_PATH = Path.home() / ".claude" / "pergula-caffeine.json"
 CAFFEINE_HOURS = (1, 2, 4, 8)
 CAFFEINE_LIMIT = 12
+CAFFEINE_TOOLS = ("caffeinate", "systemd-inhibit")
 
 # Usage: what every response cost, summed by the hour, project, session, model
 # and main agent or subagent. The CLI deletes transcripts after thirty days, so
@@ -225,6 +227,21 @@ MANIFEST = """{
 AGENT_LABEL = "dev.battoni.pergula"
 AGENT_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
 AGENT_LOG = Path.home() / "Library" / "Logs" / "pergula.log"
+
+# Linux has no launchd. A systemd user service is the same thing there: it
+# starts at login, comes back if it dies and logs to the journal.
+SERVICE_NAME = "pergula.service"
+SERVICE_PATH = Path.home() / ".config" / "systemd" / "user" / SERVICE_NAME
+SERVICE_UNIT = """[Unit]
+Description=Pergula
+
+[Service]
+ExecStart={python} "{script}" --serve --port {port}
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+"""
 
 # The system interpreter, not whatever pyenv happens to be shimming today: the
 # agent has to survive a version switch it knows nothing about.
@@ -573,10 +590,10 @@ def save_caffeine(until: float, pid: int) -> None:
 def owns_pid(pid: int) -> bool:
     """A pid outlives the process that held it, so ask what answers to this one
     before signalling it. Killing a stranger to tidy up would be worse than
-    leaving a stray `caffeinate` running."""
+    leaving a stray hold running."""
     probe = subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
                            capture_output=True, text=True)
-    return probe.stdout.strip().endswith("caffeinate")
+    return probe.stdout.strip().endswith(CAFFEINE_TOOLS)
 
 
 def caffeine_reading() -> dict:
@@ -610,19 +627,35 @@ def caffeine_state() -> dict:
     return {**reading, "claude": claude_caffeines()}
 
 
+def caffeine_command(seconds: int) -> list[str]:
+    """What holds sleep off for that long. Both commands end on their own."""
+    if on_linux():
+        return ["systemd-inhibit", "--what=idle:sleep", "--who=Pergula",
+                "--why=Keep awake", "--mode=block", "sleep", str(seconds)]
+
+    # -d holds the display, -i the idle sleep, -s the system sleep on mains
+    # and -u says a user is present. Without -i the Mac sleeps anyway and
+    # the agents stop with it, which is the whole point of the button.
+    return ["caffeinate", "-disu", "-t", str(seconds)]
+
+
 def start_caffeine(hours: float) -> dict:
+    """`failed` is there only when the command could not be started, so the page
+    can say so instead of leaving a button that seems to do nothing."""
     seconds = int(max(0.25, min(hours, CAFFEINE_LIMIT)) * 3600)
     with _CAFFEINE_LOCK:
         drop_caffeine()
 
-        # -d holds the display, -i the idle sleep, -s the system sleep on mains
-        # and -u says a user is present. Without -i the Mac sleeps anyway and
-        # the agents stop with it, which is the whole point of the button.
-        _CAFFEINE["child"] = subprocess.Popen(
-            ["caffeinate", "-disu", "-t", str(seconds)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            _CAFFEINE["child"] = subprocess.Popen(
+                caffeine_command(seconds),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            save_caffeine(0.0, 0)
+            return {**caffeine_reading(), "failed": True}
+
         _CAFFEINE["until"] = time.time() + seconds
         save_caffeine(_CAFFEINE["until"], _CAFFEINE["child"].pid)
 
@@ -1447,12 +1480,17 @@ def repository_root(cwd: str) -> str:
 
     try:
         probe = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            ["git", "-C", cwd, "rev-parse", "--git-common-dir"],
             capture_output=True, text=True, timeout=5,
         )
         common = probe.stdout.strip() if probe.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         common = ""
+
+    # Relative to `cwd` in the main checkout. `--path-format=absolute` would say
+    # so itself, but Git before 2.31 prints the flag back as if it were a path.
+    if common:
+        common = str(Path(cwd, common).resolve())
 
     root = cwd
     if common:
@@ -4748,7 +4786,8 @@ const STRINGS = {
     noSnippets: 'nenhum snippet ainda',
     saveSnippet: 'guardar', savedSnippet: 'guardado',
     palettePlaceholder: 'copiar um snippet… (enter copia)',
-    keepAwake: 'manter acordado', keepAwakeHint: 'impedir o Mac de dormir',
+    keepAwake: 'manter acordado', keepAwakeHint: 'impedir o computador de dormir',
+    awakeFailed: 'não foi possível manter o computador acordado',
     awakeFor: 'acordado · {time}', stopAwake: 'deixar dormir',
     claudeAwake: 'acordado pelo Claude · {count}', claudeMore: '+{count} Claude',
     claudeLine: '{cwd} · {age} · {limit} · pid {pid}', claudeNoLimit: 'sem limite',
@@ -4888,7 +4927,8 @@ const STRINGS = {
     noSnippets: 'no snippets yet',
     saveSnippet: 'keep', savedSnippet: 'kept',
     palettePlaceholder: 'copy a snippet… (enter copies)',
-    keepAwake: 'keep awake', keepAwakeHint: 'hold off sleep on this Mac',
+    keepAwake: 'keep awake', keepAwakeHint: 'hold off sleep on this computer',
+    awakeFailed: 'could not keep the computer awake',
     awakeFor: 'awake · {time}', stopAwake: 'let it sleep',
     claudeAwake: 'awake by Claude · {count}', claudeMore: '+{count} Claude',
     claudeLine: '{cwd} · {age} · {limit} · pid {pid}', claudeNoLimit: 'no limit',
@@ -5836,7 +5876,7 @@ function setLang(next) {
   drawMachine(true);
 }
 
-// KEEPING THE MAC AWAKE
+// KEEPING THE COMPUTER AWAKE
 
 function countdown(seconds) {
   const whole = Math.ceil(seconds / 60);
@@ -5923,6 +5963,7 @@ function onAwake(state) {
   claudeHolds = state.claude || [];
   drawAwakeHours(state.hours || []);
   paintAwake();
+  if (state.failed) toast(t('awakeFailed'));
 }
 
 function sendAwake(hours) {
@@ -5931,7 +5972,7 @@ function sendAwake(hours) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hours: hours }),
-  }).then((response) => response.json()).then(onAwake).catch(() => null);
+  }).then((response) => response.json()).then(onAwake).catch(() => toast(t('awakeFailed')));
 }
 
 async function loadAwake() {
@@ -9017,7 +9058,26 @@ def probe(port: int) -> bool:
         return False
 
 
+def on_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def open_linux_window(address: str) -> None:
+    for browser in ("google-chrome", "chromium", "chromium-browser"):
+        if shutil.which(browser):
+            subprocess.Popen([browser, f"--app={address}"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+
+    if shutil.which("xdg-open"):
+        subprocess.Popen(["xdg-open", address], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def open_window(address: str) -> None:
+    if on_linux():
+        open_linux_window(address)
+        return
+
     chrome = "/Applications/Google Chrome.app"
     if Path(chrome).is_dir():
         subprocess.Popen(
@@ -9034,16 +9094,13 @@ def launchctl(*arguments: str) -> subprocess.CompletedProcess:
     return subprocess.run(["launchctl", *arguments], capture_output=True, text=True)
 
 
-def install_agent(port: int) -> None:
-    script = Path(__file__).resolve()
-    if not Path(AGENT_PYTHON).exists():
-        sys.exit(f"pergula: {AGENT_PYTHON} does not exist — install the Command Line Tools")
+def systemctl(*arguments: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *arguments], capture_output=True, text=True)
 
-    target = f"gui/{os.getuid()}"
-    already_ours = launchctl("print", f"{target}/{AGENT_LABEL}").returncode == 0
 
-    # A foreign listener would make the agent fail to bind, and KeepAlive would
-    # retry that failure forever without ever saying so.
+def refuse_foreign_listener(port: int, already_ours: bool) -> None:
+    """A foreign listener would make the agent fail to bind, and a restart would
+    retry that failure forever without ever saying so."""
     foreign_listener = probe(port) and not already_ours
     if foreign_listener:
         sys.exit(
@@ -9051,6 +9108,76 @@ def install_agent(port: int) -> None:
             "  Stop it (ctrl+c in its terminal) and run this again,\n"
             f"  or pick another port: pergula --install --port {port + 1}"
         )
+
+
+def wait_for_agent(port: int, log: str) -> None:
+    for _ in range(12):
+        if probe(port):
+            print(f"\n  serving at http://127.0.0.1:{port}")
+            print("  from any terminal now, just run: pergula")
+            return
+
+        time.sleep(0.5)
+
+    print(f"\n  WARNING: nothing answered on {port} after 6s — see {log}")
+
+
+def install_service(port: int) -> None:
+    refuse_foreign_listener(port, systemctl("is-active", SERVICE_NAME).returncode == 0)
+
+    SERVICE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SERVICE_PATH.write_text(
+        SERVICE_UNIT.format(python=AGENT_PYTHON, script=Path(__file__).resolve(), port=port),
+        encoding="utf-8",
+    )
+    for command in (("daemon-reload",), ("enable", SERVICE_NAME), ("restart", SERVICE_NAME)):
+        result = systemctl(*command)
+        if result.returncode != 0:
+            sys.exit(f"pergula: systemctl {command[0]} failed — {result.stderr.strip()}")
+
+    log = f"journalctl --user -u {SERVICE_NAME}"
+    print(f"pergula: service installed at {SERVICE_PATH}")
+    print(f"  interpreter: {AGENT_PYTHON}")
+    print(f"  log: {log}")
+    print("  runs at login, restarted if it dies")
+    wait_for_agent(port, log)
+
+
+def uninstall_service() -> None:
+    if not SERVICE_PATH.exists():
+        print("pergula: no service installed")
+        return
+
+    systemctl("disable", "--now", SERVICE_NAME)
+    SERVICE_PATH.unlink()
+    systemctl("daemon-reload")
+    print(f"pergula: service removed ({SERVICE_PATH})")
+
+
+def report_service() -> None:
+    installed = SERVICE_PATH.exists()
+    print(f"  login service: {'installed' if installed else 'not installed'}")
+    if not installed:
+        return
+
+    shown = systemctl("show", SERVICE_NAME, "--property=ActiveState,MainPID,ExecMainStatus")
+    for line in shown.stdout.splitlines():
+        print(f"  {line}")
+
+
+def install_agent(port: int) -> None:
+    if on_linux():
+        install_service(port)
+        return
+
+    script = Path(__file__).resolve()
+    if not Path(AGENT_PYTHON).exists():
+        sys.exit(f"pergula: {AGENT_PYTHON} does not exist — install the Command Line Tools")
+
+    target = f"gui/{os.getuid()}"
+    already_ours = launchctl("print", f"{target}/{AGENT_LABEL}").returncode == 0
+
+    refuse_foreign_listener(port, already_ours)
 
     AGENT_PLIST.parent.mkdir(parents=True, exist_ok=True)
     AGENT_LOG.parent.mkdir(parents=True, exist_ok=True)
@@ -9077,19 +9204,14 @@ def install_agent(port: int) -> None:
     print(f"  interpreter: {AGENT_PYTHON}")
     print(f"  log: {AGENT_LOG}")
     print("  runs at login, restarted if it dies")
-
-    for _ in range(12):
-        if probe(port):
-            print(f"\n  serving at http://127.0.0.1:{port}")
-            print("  from any terminal now, just run: pergula")
-            return
-
-        time.sleep(0.5)
-
-    print(f"\n  WARNING: nothing answered on {port} after 6s — see {AGENT_LOG}")
+    wait_for_agent(port, str(AGENT_LOG))
 
 
 def uninstall_agent() -> None:
+    if on_linux():
+        uninstall_service()
+        return
+
     result = launchctl("bootout", f"gui/{os.getuid()}/{AGENT_LABEL}")
     removed = False
     if AGENT_PLIST.exists():
@@ -9107,6 +9229,10 @@ def uninstall_agent() -> None:
 def report_status(port: int) -> None:
     address = f"http://127.0.0.1:{port}"
     print(f"pergula: {address} — {'serving' if probe(port) else 'nothing listening'}")
+
+    if on_linux():
+        report_service()
+        return
 
     installed = AGENT_PLIST.exists()
     print(f"  login agent: {'installed' if installed else 'not installed'}")
