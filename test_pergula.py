@@ -364,6 +364,13 @@ class SessionTitle(TempTranscript):
         self.assertEqual(pergula.session_meta(self.path)["title"], "second")
 
 
+class VanishingTranscript(TempProject):
+    def test_one_deleted_after_the_listing_does_not_fail_the_index(self):
+        gone = self.path.with_name("gone.jsonl")
+        with unittest.mock.patch.object(pergula, "all_transcripts", return_value=[gone]):
+            self.assertEqual(pergula.build_index(None)["projects"], [])
+
+
 class WorktreeGroups(unittest.TestCase):
     """A session in <repo>/.claude/worktrees/<name> joins the repository's group."""
 
@@ -2075,6 +2082,176 @@ class MachineFigures(unittest.TestCase):
             self.assertEqual(pergula.process_label(command), label)
 
 
+class MachineStop(unittest.TestCase):
+    """What may be ended. The page only names a process; the answer is made here."""
+
+    def setUp(self):
+        self.table = {
+            10: process(1, "/Applications/Warp.app/Contents/MacOS/stable"),
+            12: process(10, "claude"),
+            13: process(12, "node vite", start=5),
+            14: process(15, "claude -p nested", start=6),
+            15: process(12, "tmux: server", start=11),
+            16: process(12, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --x", start=12),
+            20: process(1, "/opt/homebrew/bin/mongod --port 27019", start=7),
+            21: process(1, "nginx: master process", start=0),
+            22: process(21, "nginx: worker process", start=8),
+            30: process(1, "/usr/libexec/something", start=9),
+        }
+        self.sessions = {12: "abc"}
+
+    def allowed(self, pid, services=None):
+        services = {999: "other"} if services is None else services
+        kind, _ = pergula.owner_of(self.table, pid, self.sessions, services, {})
+        guarded = pergula.guarded_pids(self.table, self.sessions)
+        return pergula.can_stop(self.table, pid, kind, guarded, services)
+
+    def test_what_holds_another_session_may_not(self):
+        self.assertFalse(self.allowed(15))
+
+    def test_an_app_a_session_opened_is_still_an_app(self):
+        self.assertFalse(self.allowed(16))
+
+    def test_without_an_answer_from_launchd_no_service_may(self):
+        self.assertFalse(self.allowed(20, {}))
+
+    def test_what_a_session_started_and_a_loose_database_may(self):
+        self.assertTrue(self.allowed(13))
+        self.assertTrue(self.allowed(20))
+
+    def test_sessions_apps_and_the_system_may_not(self):
+        for pid in (10, 12, 14, 30, 999):
+            self.assertFalse(self.allowed(pid), pid)
+
+    def test_a_launchd_job_and_a_worker_of_root_may_not(self):
+        self.assertFalse(self.allowed(20, {20: "mongodb"}))
+        self.assertFalse(self.allowed(22))
+
+    def test_neither_this_program_nor_what_runs_it(self):
+        self.table[os.getpid()] = process(13, "python3 pergula")
+
+        self.assertFalse(self.allowed(os.getpid()))
+        self.assertFalse(self.allowed(13))
+
+    def test_a_line_only_part_of_which_may_be_stopped_has_no_button(self):
+        self.table[23] = process(1, "nginx: worker process", start=9)
+        groups = pergula.machine_groups(self.table, self.table, 1, self.sessions, {999: "other"}, {}, {})
+        stops = {(group["name"], line["label"]): line["stops"] for group in groups for line in group["processes"]}
+
+        self.assertTrue(self.allowed(23))
+        self.assertEqual(stops[("nginx", "nginx")], [])
+        self.assertEqual(stops[("abc", "node vite")], [[13, 5]])
+
+    def stop(self, targets, force=False, same=True):
+        with unittest.mock.patch.object(pergula, "machine_table", return_value=self.table), \
+                unittest.mock.patch.object(pergula, "live_sessions", return_value={"abc": {"pid": 12}}), \
+                unittest.mock.patch.object(pergula, "launchd_jobs", return_value={}), \
+                unittest.mock.patch.object(pergula, "still_there", return_value=False), \
+                unittest.mock.patch.object(pergula, "same_process", return_value=same), \
+                unittest.mock.patch.object(pergula.os, "kill") as kill:
+            return pergula.stop_processes(targets, force), kill.call_args_list
+
+    def test_asking_then_forcing(self):
+        for force, sent in ((False, pergula.signal.SIGTERM), (True, pergula.signal.SIGKILL)):
+            answer, calls = self.stop([[13, 5]], force)
+            self.assertEqual([call.args for call in calls], [(13, sent)])
+            self.assertEqual(answer["stopped"], 1)
+
+    def test_a_reused_pid_is_left_alone(self):
+        self.assertEqual(self.stop([[13, 4]])[1], [])
+        self.assertEqual(self.stop([[13, 5]], same=False)[1], [])
+
+    def test_no_table_is_no_answer_rather_than_a_success(self):
+        self.table = {}
+
+        self.assertIsNone(self.stop([[13, 5]])[0])
+
+    def test_a_registry_pid_that_is_no_longer_claude_is_no_session(self):
+        self.assertEqual(pergula.claude_sessions({"a": {"pid": 12}, "b": {"pid": 13}, "c": {"pid": 77}}, self.table),
+                         {12: "a"})
+
+    def test_the_server_refuses_whatever_the_page_says(self):
+        answer, calls = self.stop([[12, 1], [10, 1], [30, 9]])
+
+        self.assertEqual((answer["refused"], calls), ([12, 10, 30], []))
+
+    @unittest.skipUnless(pergula.KERNEL, "macOS only")
+    def test_a_zombie_is_gone(self):
+        import subprocess
+        child = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(child.wait)
+        start = pergula.process_usage(child.pid)["start"]
+        self.assertTrue(pergula.still_there(child.pid, start))
+        child.kill()
+        time.sleep(0.3)
+
+        self.assertFalse(pergula.still_there(child.pid, start))
+
+    def test_only_a_homebrew_agent_on_disk_is_switched(self):
+        folder = Path(tempfile.mkdtemp())
+        (folder / "homebrew.mxcl.db@8.plist").write_text("")
+        (folder / "com.other.plist").write_text("")
+        loaded = {"homebrew.mxcl.db@8": 5}
+
+        def launchctl(verb, *_):
+            loaded.clear()
+
+        with unittest.mock.patch.object(pergula, "LAUNCH_AGENTS", folder), \
+                unittest.mock.patch.object(pergula, "launchd_jobs", side_effect=lambda: {"x": 1, **loaded}), \
+                unittest.mock.patch.object(pergula, "launchctl", side_effect=launchctl) as call:
+            for label in ("com.other", "../homebrew.mxcl.db@8", "homebrew.mxcl.gone", ""):
+                self.assertIsNone(pergula.switch_service(label, False))
+            call.assert_not_called()
+            self.assertEqual(pergula.switch_service("homebrew.mxcl.db@8", False), {"done": True})
+            self.assertEqual(call.call_args.args[0], "bootout")
+            rows = []
+            pergula.add_switches(rows, pergula.brew_services(pergula.launchd_jobs()))
+
+        self.assertEqual([(row["name"], row["service"]["on"]) for row in rows], [("db@8", False)])
+
+
+class WriteGuard(unittest.TestCase):
+    """Any page open in the browser can post to 127.0.0.1."""
+
+    def setUp(self):
+        self.server = pergula.ThreadingHTTPServer(("127.0.0.1", 0), pergula.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.own = f"127.0.0.1:{self.server.server_port}"
+
+    def post(self, route, body=b"{}", **headers):
+        import http.client
+        connection = http.client.HTTPConnection(self.own, timeout=10)
+        self.addCleanup(connection.close)
+        sent = {"Content-Type": "application/json", **{name.replace("_", "-"): value for name, value in headers.items()}}
+        connection.request("POST", route, body, sent)
+        return connection.getresponse().status
+
+    def test_every_write_refuses_another_page(self):
+        routes = re.findall(r'"(/api/[\w/]+)": self\.', (Path(__file__).parent / "pergula").read_text())
+        self.assertIn("/api/snippet/delete", routes)
+        self.assertIn("/api/machine/stop", routes)
+        for route in routes:
+            self.assertEqual(self.post(route, Origin="https://evil.example"), 403, route)
+            self.assertEqual(self.post(route, Origin="null"), 403, route)
+            self.assertEqual(self.post(route, Host="evil.example"), 403, route)
+            self.assertEqual(self.post(route, Content_Type="text/plain"), 403, route)
+
+    def test_its_own_page_gets_through(self):
+        self.assertEqual(self.post("/api/machine/stop", Origin=f"http://{self.own}"), 400)
+        self.assertEqual(self.post("/api/machine/stop", Host="localhost:8000", Origin="http://localhost:8000"), 400)
+
+    def test_another_site_on_this_machine_does_not(self):
+        self.assertEqual(self.post("/api/machine/stop", Origin="http://127.0.0.1:3000"), 403)
+        self.assertEqual(self.post("/api/machine/stop", Host="localhost.evil.example"), 403)
+
+    def test_a_malformed_stop_is_refused(self):
+        for targets in ([], [[1, 5]], [["12", 5]], [[12]], [[True, 5]], [[-9, 5]], "12"):
+            body = json.dumps({"targets": targets}).encode()
+            self.assertEqual(self.post("/api/machine/stop", body), 400, targets)
+
+
 class MachineHistory(unittest.TestCase):
     def setUp(self):
         self.path = Path(tempfile.mkdtemp()) / "machine.json"
@@ -2104,6 +2281,14 @@ class MachineHistory(unittest.TestCase):
         self.assertEqual(len(stored["points"]), 1)
         self.assertEqual(stored["seen"], {7: {"start": 3, "session": "s"}})
 
+    def test_leaving_keeps_the_minutes_not_saved_yet(self):
+        start = time.time() // 60 * 60
+        for at in (start - 60, start):
+            pergula.record_sample(self.sample(at))
+        pergula.keep_history()
+
+        self.assertEqual([point["at"] for point in pergula.load_machine()["points"]], [start - 60, start])
+
     def test_a_broken_file_reads_as_empty(self):
         for text in ("{half", "[]", '{"version": 1, "points": [3], "seen": {}}'):
             self.path.write_text(text)
@@ -2115,8 +2300,17 @@ class MachineTab(unittest.TestCase):
         start = pergula.PAGE.index("// MACHINE\n")
         self.script = pergula.PAGE[start:pergula.PAGE.index("// WORK\n", start)]
 
-    def test_it_only_reads(self):
-        self.assertNotIn("method:", self.script)
+    def test_its_only_writes_are_the_two_stops(self):
+        self.assertEqual(self.script.count("method: 'POST'"), 1)
+        self.assertEqual(set(re.findall(r"sendMachine\('(\w+)'", self.script)), {"stop", "service"})
+
+    def test_neither_a_double_click_nor_a_held_key_confirms(self):
+        self.assertIn("Date.now() - machineArmedAt < 500", self.script)
+        self.assertIn("if (event.repeat) event.preventDefault();", self.script)
+
+    def test_a_stop_takes_two_clicks(self):
+        for call in ("stopLine(line, true)", "stopLine(line, false)", "switchService(key, group, false)"):
+            self.assertRegex(self.script, r"armedButton\([^;]*" + re.escape(call))
 
     def test_it_stops_asking_when_out_of_sight(self):
         """The asking is what makes the server measure every three seconds."""

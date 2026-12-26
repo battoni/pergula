@@ -244,6 +244,22 @@ one row per Claude session, app and service, with its memory, CPU and power.
 5. Point at the chart to see what was heaviest at any minute of the last 24
    hours.
 
+**Stopping what should not be running**
+
+Open a row and press **stop** beside a process. The first click arms the button,
+the second one stops; `esc` or a click elsewhere disarms it. The process is asked
+to finish, and only when it is still there after five seconds does **force**
+appear, which gives it no chance to save anything.
+
+- It is offered on what a session started, on what was left behind, and on a
+  database or web server nothing else looks after.
+- Never on a Claude session, an app, the system or another user's process.
+- A Homebrew service such as MySQL has one switch for the whole of it, because
+  many restart themselves when stopped any other way. It stays off until the next
+  login, and its row keeps a **start** button. Every project using it is affected.
+- Stopping one of a session's own helpers, an MCP server for instance, leaves the
+  session running without it.
+
 **What the rows are**
 
 | | |
@@ -259,7 +275,6 @@ session titles and process names. Small idle rows are folded at the end.
 
 **What to know about the numbers**
 
-- The tab only reads. It does not stop or slow down anything.
 - Memory includes what macOS has compressed, so the rows can add up to more than
   the Mac has.
 - The rows add up to less CPU than the total: the kernel, and processes that
@@ -372,6 +387,10 @@ machine tab asks macOS, through the kernel and `ps`, `vm_stat`, `ioreg` and
 `launchctl list`, which read too. Of a
 command line it keeps the program, the script it runs and the port, never the
 other arguments, which can hold a password.
+
+It ends a process, or switches a Homebrew service, only when **stop**, **force** or
+**start** is pressed. Anything that changes something is accepted from pergula's own
+page alone: another site open in the same browser is refused.
 
 Nothing leaves the machine — no account, no sync, no telemetry. The one network
 call is the **work** tab's: it asks GitHub, through your own `gh`, which pull

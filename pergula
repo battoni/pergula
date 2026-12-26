@@ -296,10 +296,15 @@ APP_COMMAND = re.compile(
 INTERPRETERS = r"(node|bun|deno|python[\d.]*|php[\d.]*|ruby|npm|npx|sh|bash|zsh)$"
 PRELOAD_FLAGS = {"-r", "--require", "--import", "--loader"}
 KNOWN_SERVICES = {"mysqld", "mongod", "redis-server", "postgres", "nginx", "php-fpm", "memcached", "dnsmasq"}
-_MACHINE = {"table": {}, "at": 0.0, "seen": {}, "services": {}, "whole": None, "kinds": None,
+_MACHINE = {"table": {}, "at": 0.0, "seen": {}, "services": {}, "brew": {}, "whole": None, "kinds": None,
             "slowAt": 0.0, "ticks": [], "answer": None, "points": [], "pending": [], "savedAt": 0.0,
             "watchedUntil": 0.0}
 _MACHINE_LOCK = threading.Lock()
+LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
+BREW_LABEL = re.compile(r"homebrew\.mxcl\.[A-Za-z0-9][A-Za-z0-9@._+-]*")
+STOP_PATIENCE = 5
+STOP_LIMIT = 512
+SWITCH_PATIENCE = 20
 _MACHINE_WAKE = threading.Event()
 _TOTALS = {"ticks": [], "at": 0.0, "answer": None}
 _TOTALS_LOCK = threading.Lock()
@@ -969,10 +974,12 @@ def build_index(scope: Path | None) -> dict:
     if not transcripts:
         return {"token": "empty", "projects": [], "active": None}
 
-    newest = max(transcripts, key=lambda path: path.stat().st_mtime)
+    # One deleted since the listing sorts last instead of failing the answer.
+    newest = max(transcripts, key=modified_at)
+    changed = modified_at(newest)[0]
     live = live_sessions()
     names = load_names()
-    token = f"{len(transcripts)}:{newest}:{signature(newest)}:{names_stamp()}:{live_stamp(live)}"
+    token = f"{len(transcripts)}:{newest}:{changed}:{names_stamp()}:{live_stamp(live)}"
 
     groups: dict[str, dict] = {}
     for path in transcripts:
@@ -2675,21 +2682,45 @@ def process_label(command: str) -> str:
     return (label[:60] + (f" :{port.group(1)}" if port else "")).strip()
 
 
-def service_names() -> dict:
-    """pid -> name of the launchd jobs that are neither Apple's nor an app."""
-    names = {}
+def launchd_jobs() -> dict:
+    """label -> pid of every job launchd has loaded for this user, 0 when it is
+    loaded and not running."""
+    jobs = {}
     for line in output_of("launchctl", "list").splitlines():
         parts = line.split("\t")
-        running = len(parts) == 3 and parts[0].isdigit()
-        if not running:
-            continue
+        listed = len(parts) == 3 and parts[2] != "Label"
+        if listed:
+            jobs[parts[2]] = int(parts[0]) if parts[0].isdigit() else 0
 
-        apples = parts[2].split(".")[1:2] == ["apple"]
-        internal = apples or parts[2].startswith(("application.", "0x"))
-        if not internal:
-            names[int(parts[0])] = re.sub(r"^homebrew\.mxcl\.", "", parts[2])
+    return jobs
+
+
+def service_names(jobs: dict) -> dict:
+    """pid -> name of the running jobs that are neither Apple's nor an app."""
+    names = {}
+    for label, pid in jobs.items():
+        apples = label.split(".")[1:2] == ["apple"]
+        internal = apples or label.startswith(("application.", "0x"))
+        if pid and not internal:
+            names[pid] = re.sub(r"^homebrew\.mxcl\.", "", label)
 
     return names
+
+
+def brew_services(jobs: dict) -> dict:
+    """name -> {label, on} of the Homebrew services with a launch agent on disk.
+    `brew services stop` removes the file, so one that is there and not loaded
+    was stopped until the next login, which is what this program does."""
+    if not jobs:
+        return {}
+
+    found = {}
+    for path in sorted(LAUNCH_AGENTS.glob("homebrew.mxcl.*.plist")):
+        label = path.name[:-len(".plist")]
+        if BREW_LABEL.fullmatch(label):
+            found[label[len("homebrew.mxcl."):]] = {"label": label, "on": label in jobs}
+
+    return found
 
 
 def ancestry(table: dict, pid: int) -> list[int]:
@@ -2802,10 +2833,54 @@ def add_known(total: float | None, value: float | None) -> float | None:
     return (total or 0.0) + value
 
 
+def claude_sessions(live: dict, table: dict) -> dict:
+    """pid -> session id. The registry outlives a reboot, and a pid in it may
+    now be anything, so the process has to be a `claude` still."""
+    return {entry["pid"]: session for session, entry in live.items()
+            if entry["pid"] in table and is_claude(table[entry["pid"]]["command"])}
+
+
+def guarded_pids(table: dict, sessions: dict) -> set[int]:
+    """Every Claude session and this program, with all that is above them: a
+    terminal multiplexer that ends takes the session inside it along."""
+    guarded = set(ancestry(table, os.getpid()))
+    for pid, row in table.items():
+        if pid in sessions or is_claude(row["command"]):
+            guarded.update(ancestry(table, pid))
+
+    return guarded
+
+
+def can_stop(table: dict, pid: int, kind: str, guarded: set[int], services: dict) -> bool:
+    """What the stop button may end: what a session started, what it left
+    behind, and a database or web server nobody supervises. Never a session,
+    an app, the system, another user's process or this program. A launchd job
+    is out too: it would come back, and has its own switch."""
+    row = table.get(pid)
+    readable = row is not None and bool(row["start"])
+    if not readable or pid in guarded:
+        return False
+
+    # A session can open an app; the app is still the person's.
+    if APP_COMMAND.match(row["command"]):
+        return False
+
+    if kind in ("session", "left"):
+        return True
+
+    # A worker whose master belongs to root is replaced the moment it ends. No
+    # services at all means launchctl did not answer, not that none exist.
+    line = ancestry(table, pid)
+    whole_line_ours = all(table[step]["start"] for step in line)
+    supervised = not services or any(step in services for step in line)
+    return kind == "service" and whole_line_ours and not supervised
+
+
 def machine_groups(before: dict, table: dict, span: float, sessions: dict, services: dict,
                    seen: dict, cards: dict) -> list[dict]:
     """One row per session, app, service and leftover, and one for the system."""
     groups: dict[tuple, dict] = {}
+    guarded = guarded_pids(table, sessions)
     for pid, row in table.items():
         kind, name = owner_of(table, pid, sessions, services, seen)
         used = used_between(before.get(pid), row, span)
@@ -2824,8 +2899,11 @@ def machine_groups(before: dict, table: dict, span: float, sessions: dict, servi
 
         label = process_label(row["command"])
         line = group["processes"].setdefault(label, {
-            "label": label, "pids": [], "age": 0, "memory": 0, "cpu": 0.0, "watts": None})
+            "label": label, "pids": [], "stops": [], "age": 0, "memory": 0, "cpu": 0.0, "watts": None})
         line["pids"].append(pid)
+        if can_stop(table, pid, kind, guarded, services):
+            line["stops"].append([pid, row["start"]])
+
         line["age"] = max(line["age"], row["age"])
         group["count"] += 1
         group["fast"] = add_known(group["fast"], used["fast"])
@@ -2835,11 +2913,122 @@ def machine_groups(before: dict, table: dict, span: float, sessions: dict, servi
             target["watts"] = add_known(target["watts"], used["watts"])
 
     for group in groups.values():
+        # A button that ends half of what its line names would lie about the rest.
+        for line in group["processes"].values():
+            whole = len(line["stops"]) == len(line["pids"]) <= STOP_LIMIT
+            if not whole:
+                line["stops"] = []
+
         lines = sorted(group["processes"].values(), key=lambda line: (line["memory"], line["cpu"]), reverse=True)
         group["hidden"] = max(0, len(lines) - MACHINE_LINES)
         group["processes"] = lines[:MACHINE_LINES]
 
     return sorted(groups.values(), key=lambda group: group["memory"], reverse=True)
+
+
+def add_switches(groups: list[dict], brew: dict) -> None:
+    """The Homebrew services get their switch, and a stopped one keeps a row:
+    without it there would be nothing to start it again from."""
+    for name, service in brew.items():
+        row = next((group for group in groups if group["key"] == f"service:{name}"), None)
+        if row is not None:
+            row["service"] = service
+            continue
+
+        if not service["on"]:
+            groups.append({"key": f"service:{name}", "kind": "service", "name": name, "title": "",
+                           "state": "", "session": "", "memory": 0, "cpu": 0.0, "fast": None,
+                           "watts": None, "count": 0, "processes": [], "hidden": 0, "service": service})
+
+
+def same_process(pid: int, start: int) -> bool:
+    usage = process_usage(pid)
+    return usage is not None and usage["start"] == start
+
+
+def still_there(pid: int, start: int) -> bool:
+    """The same process, and not a zombie: one that ended waits in the table
+    until its parent asks how it went, and a busy session may never ask."""
+    return same_process(pid, start) and not output_of("ps", "-o", "stat=", "-p", str(pid)).startswith("Z")
+
+
+def stop_processes(targets: list, force: bool) -> dict | None:
+    """Ask each process to end and say which are still there after a while.
+    The page only names them: whether one may be stopped is decided again here,
+    on the table as it is now. None when that table could not be read."""
+    table = machine_table()
+    if not table:
+        return None
+
+    sessions = claude_sessions(live_sessions(), table)
+    services = service_names(launchd_jobs())
+    guarded = guarded_pids(table, sessions)
+    with _MACHINE_LOCK:
+        seen = dict(_MACHINE["seen"])
+
+    asked, refused = [], []
+    for pid, start in targets:
+        present = pid in table and table[pid]["start"] == start
+        if not present:
+            continue
+
+        kind, _ = owner_of(table, pid, sessions, services, seen)
+        allowed = can_stop(table, pid, kind, guarded, services)
+        if not allowed:
+            refused.append(pid)
+            continue
+
+        # The table took a moment to read, and a pid can change hands in it.
+        if not same_process(pid, start):
+            continue
+
+        try:
+            os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            refused.append(pid)
+            continue
+
+        asked.append((pid, start))
+
+    waited = time.time() + STOP_PATIENCE
+    left = [target for target in asked if still_there(*target)]
+    while left and time.time() < waited:
+        time.sleep(0.2)
+        left = [target for target in left if still_there(*target)]
+
+    _MACHINE_WAKE.set()
+    return {"stopped": len(asked) - len(left), "left": [pid for pid, _ in left], "refused": refused}
+
+
+def switch_service(label: str, on: bool) -> dict | None:
+    """Stop a Homebrew service until the next login, or start it again. Through
+    launchd, because one with KeepAlive comes back from a signal. None when the
+    label is not one of them. `done` is False while launchd still has it the
+    other way: a database can take its time to close."""
+    known = {service["label"] for service in brew_services(launchd_jobs()).values()}
+    if label not in known:
+        return None
+
+    target = f"gui/{os.getuid()}"
+    command = ("bootstrap", target, str(LAUNCH_AGENTS / f"{label}.plist"))
+    if not on:
+        command = ("bootout", f"{target}/{label}")
+
+    launchctl(*command)
+    waited = time.time() + SWITCH_PATIENCE
+    done = False
+    while not done and time.time() < waited:
+        jobs = launchd_jobs()
+        # An empty list is launchctl not answering, not every job gone.
+        done = bool(jobs) and (label in jobs) == on
+        if not done:
+            time.sleep(0.2)
+
+    _MACHINE["slowAt"] = 0.0
+    _MACHINE_WAKE.set()
+    return {"done": done}
 
 
 def heaviest(groups: list[dict], count: int = 3) -> list[list]:
@@ -2894,7 +3083,9 @@ def slow_readings(now: float) -> None:
         return
 
     _MACHINE["slowAt"] = now
-    _MACHINE["services"] = service_names()
+    jobs = launchd_jobs()
+    _MACHINE["services"] = service_names(jobs)
+    _MACHINE["brew"] = brew_services(jobs)
     _MACHINE["whole"] = whole_watts()
     if _MACHINE["kinds"] is None:
         _MACHINE["kinds"] = core_kinds()
@@ -2910,9 +3101,7 @@ def sample_machine() -> None:
     loads = core_loads(_MACHINE["ticks"], ticks)
     _MACHINE["ticks"] = ticks
 
-    # The registry outlives a reboot, and a pid in it may now be anything.
-    sessions = {entry["pid"]: session for session, entry in live.items()
-                if entry["pid"] in table and is_claude(table[entry["pid"]]["command"])}
+    sessions = claude_sessions(live, table)
     cards = {session: session_card(session, live) for session in sessions.values()}
     seen = remember_owners(table, sessions, _MACHINE["seen"], cards)
 
@@ -2929,6 +3118,7 @@ def sample_machine() -> None:
     average = round(sum(loads) / len(loads), 1) if loads else None
     totals = {**machine_totals(), "cores": [round(load) for load in loads], "cpu": average}
     groups = machine_groups(before, table, span, sessions, _MACHINE["services"], seen, cards)
+    add_switches(groups, _MACHINE["brew"])
     measured = None
     for group in groups:
         measured = add_known(measured, group["watts"])
@@ -2947,22 +3137,22 @@ def sample_machine() -> None:
 
 
 def record_sample(sample: dict) -> None:
-    """Samples gather until the minute turns, then become one point."""
-    pending = _MACHINE["pending"]
-    turned = pending and pending[0]["at"] // 60 != sample["at"] // 60
-    if turned:
-        with _MACHINE_LOCK:
+    """Samples gather until the minute turns, then become one point. All of it
+    under the lock: a shutdown saves the same file from another thread."""
+    with _MACHINE_LOCK:
+        pending = _MACHINE["pending"]
+        turned = pending and pending[0]["at"] // 60 != sample["at"] // 60
+        if turned:
             oldest = sample["at"] - MACHINE_HISTORY
             points = [point for point in _MACHINE["points"] if point["at"] > oldest]
             _MACHINE["points"] = [*points, minute_point(pending)]
+            pending.clear()
 
-        pending.clear()
-
-    pending.append(sample)
-    due = turned and sample["at"] - _MACHINE["savedAt"] >= MACHINE_SAVE_EVERY
-    if due:
-        _MACHINE["savedAt"] = sample["at"]
-        save_machine(_MACHINE["points"], _MACHINE["seen"])
+        pending.append(sample)
+        due = turned and sample["at"] - _MACHINE["savedAt"] >= MACHINE_SAVE_EVERY
+        if due:
+            _MACHINE["savedAt"] = sample["at"]
+            save_machine(_MACHINE["points"], _MACHINE["seen"])
 
 
 def machine_loop() -> None:
@@ -2987,6 +3177,20 @@ def machine_loop() -> None:
         first = _MACHINE["answer"] is None
         _MACHINE_WAKE.wait(MACHINE_WATCHED if watched or first else MACHINE_IDLE)
         _MACHINE_WAKE.clear()
+
+
+def keep_history() -> None:
+    """On the way out, what the periodic save has not reached yet."""
+    with _MACHINE_LOCK:
+        pending = list(_MACHINE["pending"])
+        points = _MACHINE["points"] + ([minute_point(pending)] if pending else [])
+        started = bool(points)
+        if started:
+            save_machine(points, dict(_MACHINE["seen"]))
+
+
+def leave(_signal, _frame) -> None:
+    raise SystemExit(0)
 
 
 def machine_answer() -> dict:
@@ -3157,6 +3361,43 @@ class Handler(BaseHTTPRequestHandler):
 
         return body if isinstance(body, dict) else None
 
+    def from_this_page(self) -> bool:
+        """Any page open in the browser can post to 127.0.0.1. Its own Origin
+        gives it away; a name it points at this address shows in Host; and JSON
+        is a type it may not send across without asking first."""
+        host = self.headers.get("Host") or ""
+        origin = self.headers.get("Origin")
+        # Any port: a tunnel to this one is still the person's own page.
+        own_host = re.fullmatch(r"(127\.0\.0\.1|localhost)(:\d+)?", host) is not None
+        own_origin = origin is None or origin == f"http://{host}"
+        return own_host and own_origin and self.headers.get_content_type() == "application/json"
+
+    def stop_process(self, payload: dict):
+        targets = payload.get("targets")
+        well_formed = isinstance(targets, list) and 0 < len(targets) <= STOP_LIMIT and all(
+            isinstance(target, list) and len(target) == 2
+            and all(type(value) is int and value > 1 for value in target)
+            for target in targets)
+        if not well_formed:
+            self.send_bad()
+            return
+
+        answer = stop_processes(targets, payload.get("force") is True)
+        if answer is None:
+            self.send_payload(503, b"no reading", "text/plain; charset=utf-8")
+            return
+
+        self.send_ok(answer)
+
+    def set_service(self, payload: dict):
+        on = payload.get("on")
+        result = switch_service(str(payload.get("label") or ""), on) if isinstance(on, bool) else None
+        if result is None:
+            self.send_bad()
+            return
+
+        self.send_ok(result)
+
     def do_POST(self):
         routes = {
             "/api/rename": self.rename_project,
@@ -3165,10 +3406,16 @@ class Handler(BaseHTTPRequestHandler):
             "/api/favourite": self.star_snippet,
             "/api/caffeine": self.set_caffeine,
             "/api/usage/settings": self.set_usage_settings,
+            "/api/machine/stop": self.stop_process,
+            "/api/machine/service": self.set_service,
         }
         route = routes.get(urlparse(self.path).path)
         if not route:
             self.send_payload(404, b"not found", "text/plain; charset=utf-8")
+            return
+
+        if not self.from_this_page():
+            self.send_payload(403, b"forbidden", "text/plain; charset=utf-8")
             return
 
         payload = self.read_body()
@@ -4075,10 +4322,21 @@ PAGE = r"""<!doctype html>
   .chip.state.error { --status: var(--state-error); }
   .mlines { padding: 6px 14px 10px 28px; background: var(--code); }
   .mline {
-    display: grid; grid-template-columns: minmax(0, 1fr) 92px 72px 56px 92px; gap: 12px;
-    padding: 3px 0; font-size: 12px; color: var(--muted);
+    display: grid; grid-template-columns: minmax(0, 1fr) 92px 72px 56px 92px 150px; gap: 12px;
+    align-items: center; min-height: 28px; padding: 1px 0; font-size: 12px; color: var(--muted);
   }
   .mline code { font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--body); overflow-wrap: anywhere; }
+  .mline .act, .mservice { display: flex; justify-content: flex-end; align-items: center; gap: 8px; white-space: nowrap; }
+  .mline .act .still { color: var(--state-needs-you); }
+  .mservice { padding: 6px 0 2px; font-size: 12px; color: var(--muted); }
+  #machine .mservice .note { flex: 1; min-width: 0; white-space: normal; }
+  .mstop {
+    padding: 2px 10px; background: none; border: 1px solid var(--line); border-radius: 7px;
+    color: var(--body); font: inherit; font-size: 11.5px; cursor: pointer;
+  }
+  .mstop:hover { border-color: var(--danger); color: var(--heading); }
+  .mstop.armed { border-color: var(--danger); color: var(--danger); font-weight: 600; }
+  .mstop:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .rail-foot #gauge { font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
   .rail-foot #gauge.alert { border-color: var(--state-needs-you); color: var(--state-needs-you); }
   .toast {
@@ -4114,6 +4372,9 @@ PAGE = r"""<!doctype html>
     .mrow .about { grid-column: 1 / -1; }
     .mrow .num:nth-child(2) { text-align: left; }
     .mline { grid-template-columns: minmax(0, 1fr) 62px 44px; }
+    .mline .act { grid-column: 1 / -1; }
+    .mline .act:empty { display: none; }
+    .mservice { flex-wrap: wrap; }
     .mline .num:nth-child(2), .mline .num:nth-child(5) { display: none; }
     .wcard .chips { margin-left: 0; flex-basis: 100%; }
     .stats, .stats.three { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -4522,6 +4783,15 @@ const STRINGS = {
     machineSum: 'a memória inclui a comprimida, então as linhas podem somar mais que a memória do Mac',
     machineLoose: '{p} da cpu foi do kernel e de processos que terminaram entre duas leituras',
     machineRead: 'lido às {t}', machineReading: 'medindo…', machineFailed: 'não foi possível ler a máquina',
+    stopIt: 'parar', stopSure: 'confirmar parada', stopAsking: 'parando…', stopEnded: 'parado',
+    stopStill: 'ainda rodando', stopForce: 'forçar', stopForceSure: 'confirmar à força',
+    stopDone: '{name} parado · {size} liberados', stopFailed: 'não foi possível mudar {name}',
+    stopRefused: '{name} não pode ser parado daqui',
+    serviceStart: 'iniciar', serviceOff: 'parado até o próximo login', serviceOffChip: 'parado',
+    serviceNote: 'serviço do Homebrew · parar vale até o próximo login',
+    serviceSure: 'parar {name} para todos os projetos',
+    stopGone: '{name} já tinha terminado', serviceSlow: '{name} ainda está mudando de estado',
+    serviceStarted: '{name} iniciado', serviceStopped: '{name} parado até o próximo login',
     machinePause: 'pausar', machineResume: 'retomar', machineFrozen: 'pausado · leitura das {t}',
     machinePauseHint: 'congelar esta leitura', machineResumeHint: 'voltar a medir',
     machineUnsupported: 'as medições só existem no macOS', gaugeHint: 'memória com {p} · abrir a máquina',
@@ -4653,6 +4923,15 @@ const STRINGS = {
     machineSum: 'memory includes what is compressed, so the rows can add up to more than the Mac has',
     machineLoose: '{p} of the cpu went to the kernel and to processes that ended between readings',
     machineRead: 'read at {t}', machineReading: 'measuring…', machineFailed: 'could not read the machine',
+    stopIt: 'stop', stopSure: 'confirm stop', stopAsking: 'stopping…', stopEnded: 'stopped',
+    stopStill: 'still running', stopForce: 'force', stopForceSure: 'confirm force',
+    stopDone: '{name} stopped · {size} released', stopFailed: 'could not change {name}',
+    stopRefused: '{name} cannot be stopped from here',
+    serviceStart: 'start', serviceOff: 'stopped until the next login', serviceOffChip: 'stopped',
+    serviceNote: 'Homebrew service · a stop lasts until the next login',
+    serviceSure: 'stop {name} for every project',
+    stopGone: '{name} had already ended', serviceSlow: '{name} is still changing',
+    serviceStarted: '{name} started', serviceStopped: '{name} stopped until the next login',
     machinePause: 'pause', machineResume: 'resume', machineFrozen: 'paused · reading from {t}',
     machinePauseHint: 'hold this reading', machineResumeHint: 'go back to live readings',
     machineUnsupported: 'the readings only exist on macOS', gaugeHint: 'memory {p} · open the machine tab',
@@ -6925,7 +7204,7 @@ const MACHINE_KINDS = ['session', 'app', 'service', 'left', 'system'];
 const MACHINE_COLUMNS = ['memory', 'cpu', 'watts'];
 const MACHINE_METRICS = ['cpu', 'memory', 'swap', 'watts'];
 
-// Read-only. The server measures more often while this tab keeps asking, so
+// The server measures more often while this tab keeps asking, so
 // the asking stops the moment the tab or the window is out of sight.
 let machineData = null;
 let machineFailed = false;
@@ -6940,6 +7219,11 @@ let machineRun = 0;
 let machineBoxes = null;
 let machineSmall = false;
 let machinePaused = false;
+let machineArmed = '';
+let machineArmedAt = 0;
+const machineLineOrder = new Map();
+// What became of each stop, by process: asking, still (it is there yet), done.
+const machineStops = new Map();
 let machineTotals = null;
 const machineOpen = new Set();
 
@@ -6996,6 +7280,7 @@ function ageLabel(seconds) {
 // Dozens of idle helpers hold a few megabytes each. They stay folded until
 // asked for, or until the filters are what is asking.
 function isSmall(group) {
+  if (group.service) return false;
   return group.memory < 100 * 1048576 && group.cpu < 5 && group.kind !== 'session' && group.kind !== 'left';
 }
 
@@ -7327,10 +7612,171 @@ function swapButtons(box, buttons) {
   if (twin) twin.focus();
 }
 
+async function sendMachine(route, payload) {
+  const response = await fetch('/api/machine/' + route, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
+}
+
+function targetKey(target) {
+  return target.join(':');
+}
+
+function markStops(keys, outcome) {
+  for (const key of keys) machineStops.set(key, outcome(key));
+}
+
+function settleStops(keys, outcome) {
+  markStops(keys, outcome);
+  drawMachineRows(true);
+  pollMachine();
+}
+
+async function stopLine(line, force) {
+  const keys = line.stops.map(targetKey);
+  markStops(keys, () => 'asking');
+  drawMachineRows(true);
+  try {
+    const answer = await sendMachine('stop', { targets: line.stops, force: force });
+    const left = new Set(answer.left.map(String));
+    const refused = new Set(answer.refused.map(String));
+    const nothing = !answer.stopped && !left.size && !refused.size;
+    const all = answer.stopped === line.stops.length;
+    if (refused.size) toast(t('stopRefused', { name: line.label }));
+    if (nothing) toast(t('stopGone', { name: line.label }));
+    if (all) toast(t('stopDone', { name: line.label, size: weight(line.memory) }));
+    settleStops(keys, (key) => {
+      const pid = key.split(':')[0];
+      if (refused.has(pid)) return '';
+      return left.has(pid) ? 'still' : 'done';
+    });
+  } catch (error) {
+    toast(t('stopFailed', { name: line.label }));
+    settleStops(keys, () => '');
+  }
+}
+
+async function switchService(key, group, on) {
+  machineStops.set(key, 'asking');
+  drawMachineRows(true);
+  try {
+    const answer = await sendMachine('service', { label: group.service.label, on: on });
+    if (answer.done) group.service.on = on;
+    if (answer.done) toast(t(on ? 'serviceStarted' : 'serviceStopped', { name: group.name }));
+    if (!answer.done) toast(t('serviceSlow', { name: group.name }));
+    settleStops([key], () => '');
+  } catch (error) {
+    toast(t('stopFailed', { name: group.name }));
+    settleStops([key], () => '');
+  }
+}
+
+// The first click arms, the second acts. Escape or a click anywhere else
+// disarms, and so does the process ending on its own.
+function armedButton(key, label, confirm, act) {
+  const armed = machineArmed === key;
+  const button = machineButton(armed ? confirm : label, false, () => {
+    // The second half of a double-click is not a second decision.
+    const hasty = armed && Date.now() - machineArmedAt < 500;
+    if (hasty) return;
+
+    machineArmed = armed ? '' : key;
+    machineArmedAt = Date.now();
+    if (armed) act();
+    if (!armed) drawMachineRows(true);
+  }, 'stop ' + key);
+  button.className = 'mstop' + (armed ? ' armed' : '');
+  // Nor is a key held down.
+  button.addEventListener('keydown', (event) => {
+    if (event.repeat) event.preventDefault();
+  });
+  button.removeAttribute('aria-pressed');
+  return button;
+}
+
+function disarmMachine() {
+  if (!machineArmed) return;
+  machineArmed = '';
+  if (view === 'machine' && machineBoxes) drawMachineRows(true);
+}
+
+function lineAction(line) {
+  const box = document.createElement('span');
+  box.className = 'act';
+  if (!line.stops.length) return box;
+
+  // By process, not by name: a server started again is not the one stopped, and
+  // of three that were asked the one that stayed still needs its force.
+  const keys = line.stops.map(targetKey);
+  const key = keys.join(' ');
+  const outcomes = keys.map((one) => machineStops.get(one));
+  if (outcomes.includes('asking')) {
+    box.textContent = t('stopAsking');
+    return box;
+  }
+
+  if (outcomes.includes('still')) {
+    box.append(textSpan('still', t('stopStill')),
+               armedButton(key, t('stopForce'), t('stopForceSure'), () => stopLine(line, true)));
+    return box;
+  }
+
+  const ended = outcomes.every((outcome) => outcome === 'done');
+  if (ended) {
+    box.textContent = t('stopEnded');
+    return box;
+  }
+
+  box.appendChild(armedButton(key, t('stopIt'), t('stopSure'), () => stopLine(line, false)));
+  return box;
+}
+
+function serviceAction(group) {
+  const box = document.createElement('div');
+  box.className = 'mservice';
+  const key = 'service ' + group.service.label;
+  if (machineStops.get(key) === 'asking') {
+    box.textContent = t('stopAsking');
+    return box;
+  }
+
+  if (!group.service.on) {
+    const start = machineButton(t('serviceStart'), false, () => switchService(key, group, true), 'stop ' + key);
+    start.className = 'mstop';
+    start.removeAttribute('aria-pressed');
+    box.append(textSpan('note', t('serviceOff')), start);
+    return box;
+  }
+
+  box.append(textSpan('note', t('serviceNote')),
+             armedButton(key, t('stopIt'), t('serviceSure', { name: group.name }),
+                         () => switchService(key, group, false)));
+  return box;
+}
+
+// The lines of an open row hold their places under the pointer, as rows do: a
+// stop button must not become another process's on the way to it.
+function steadyLines(group) {
+  const before = machineLineOrder.get(group.key) || [];
+  const pointing = before.length > 0 && machineBoxes.rows.matches(':hover');
+  const lines = [...group.processes];
+  const place = (line) => {
+    const index = before.indexOf(line.label);
+    return index < 0 ? before.length : index;
+  };
+  if (pointing) lines.sort((one, other) => place(one) - place(other));
+  machineLineOrder.set(group.key, lines.map((line) => line.label));
+  return lines;
+}
+
 function machineLines(group) {
   const box = document.createElement('div');
   box.className = 'mlines';
-  for (const line of group.processes) {
+  for (const line of steadyLines(group)) {
     const row = document.createElement('div');
     row.className = 'mline';
     const many = line.pids.length > 1;
@@ -7338,9 +7784,10 @@ function machineLines(group) {
     name.title = 'pid ' + line.pids.join(', ');
     row.append(name, textSpan('num', t('workAgo', { t: ageLabel(line.age) })),
                textSpan('num', weight(line.memory)), textSpan('num', percent(line.cpu)),
-               textSpan('num', wattsLabel(line.watts)));
+               textSpan('num', wattsLabel(line.watts)), lineAction(line));
     box.appendChild(row);
   }
+  if (group.service) box.appendChild(serviceAction(group));
   if (group.hidden) box.appendChild(textSpan('note', t('machineHidden', { n: group.hidden })));
   return box;
 }
@@ -7360,6 +7807,8 @@ function machineRow(group, share) {
   who.append(textSpan('name', group.kind === 'system' ? t('machineSystem') : group.name),
              chip(machineKindChip(group.kind)));
   const state = group.kind === 'session' && group.state ? stateLabel(group.state) : '';
+  const off = group.service && !group.service.on;
+  if (off) who.appendChild(chip(t('serviceOffChip')));
   if (state) who.appendChild(chip(state, 'state ' + group.state.replace('_', '-')));
   const ended = group.kind === 'left';
   const title = ended ? t('machineEnded', { title: group.title || group.session }) : group.title;
@@ -7388,11 +7837,11 @@ function machineRow(group, share) {
   return box;
 }
 
-function drawMachineRows() {
+function drawMachineRows(acted) {
   // Text being selected is text about to be copied.
   const selection = window.getSelection();
   const selecting = !selection.isCollapsed && machineBoxes.rows.contains(selection.anchorNode);
-  if (selecting) return;
+  if (selecting && !acted) return;
 
   swapButtons(machineBoxes.sorts, MACHINE_COLUMNS.map((column) => machineButton(
     machineMetricLabel(column), column === machineSort, () => {
@@ -7417,7 +7866,7 @@ function drawMachineRows() {
     fold.className = 'mrow mfold';
     rows.appendChild(fold);
   }
-  const twin = key && [...rows.querySelectorAll('.mrow')].find((button) => button.dataset.key === key);
+  const twin = key && [...rows.querySelectorAll('button')].find((button) => button.dataset.key === key);
   if (twin) twin.focus();
   if (!groups.length) rows.appendChild(textSpan('empty', t('nothingFound')));
 
@@ -7505,6 +7954,15 @@ function togglePause() {
 }
 
 machinePause.addEventListener('click', togglePause);
+document.addEventListener('click', (event) => {
+  // A redraw has already taken the button out of the page by the time its own
+  // click gets here, so what was clicked is read from the event.
+  const onStop = event.target.closest && event.target.closest('.mstop');
+  if (!onStop) disarmMachine();
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') disarmMachine();
+});
 tabMachine.addEventListener('click', () => setView('machine'));
 gauge.addEventListener('click', () => setView('machine'));
 
@@ -8728,11 +9186,15 @@ def main() -> None:
     if wants_window:
         open_window(address)
 
+    # launchd says SIGTERM, on a deploy as on a logout.
+    signal.signal(signal.SIGTERM, leave)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         stop_caffeine()
         print("\npergula: stopped")
+    finally:
+        keep_history()
 
 
 if __name__ == "__main__":

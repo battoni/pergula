@@ -107,6 +107,12 @@ is what tells a survivor from a stranger that got the same number. `make serve`
 runs a second sampler over the same history file as the agent, so the last one
 to save wins.
 
+**`can_stop` is a security boundary.** The page names a pid and its start time;
+`stop_processes` decides again on a fresh table, and the tests treat it as one.
+Homebrew services go through `launchctl bootout`, never a signal: with
+`KeepAlive` they come back. Every POST passes `from_this_page`, so a new write
+route is covered by being in the `routes` table.
+
 **Transcripts only ever grow.** `parse_transcript` relies on that to parse
 incrementally from a saved byte offset. The offset bookkeeping fails silently, so
 change it only with the tests in front of you.

@@ -14,7 +14,13 @@ Notable changes to pergula. Newest first.
   24 hours are kept at one point a minute in `~/.claude/pergula-machine.json`,
   and pointing at a minute names what was heaviest then. The sidebar footer
   carries `cpu · ram · swap` on every tab. `pause` holds the reading so it can
-  be sorted, filtered and opened without moving. Read-only for now.
+  be sorted, filtered and opened without moving.
+- **Stop, in the machine tab.** Two clicks end what a session started, what it
+  left behind, or a stray database; `force` is offered when a process is still
+  there after five seconds. A Homebrew service is switched through launchd, so
+  one with `KeepAlive` stays off until the next login, and can be started again
+  from its row. The server decides again, by pid and start time, what may be
+  stopped.
 
 - **The awake button sees what Claude sessions left running.** On 14/11/2026
   an away run started a bare `caffeinate -dims` and the Mac stayed awake for 51
@@ -26,6 +32,15 @@ Notable changes to pergula. Newest first.
   read-only and refreshed every 30 seconds. Claude Code's own
   `caffeinate -i -t 300` hangs straight off `claude`, not off a shell, and is
   left out.
+
+### Fixed
+
+- **Writes are accepted from pergula's own page only.** Any site open in the
+  browser could post to `127.0.0.1` and rename a project or delete a snippet.
+  Every write now checks `Host`, `Origin` and the content type.
+- A transcript deleted while the session list was being built no longer fails
+  that refresh.
+- The machine history keeps its last minutes across a restart.
 
 ### Changed
 
