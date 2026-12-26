@@ -38,6 +38,9 @@ Notable changes to pergula. Newest first.
 - **Writes are accepted from pergula's own page only.** Any site open in the
   browser could post to `127.0.0.1` and rename a project or delete a snippet.
   Every write now checks `Host`, `Origin` and the content type.
+- **Reads answer to this Mac's own name only.** A site that pointed its domain at
+  `127.0.0.1` after loading (DNS rebinding) could read the transcripts. Every
+  request now has to be for `127.0.0.1` or `localhost`, on any port.
 - A transcript deleted while the session list was being built no longer fails
   that refresh.
 - The machine history keeps its last minutes across a restart.
