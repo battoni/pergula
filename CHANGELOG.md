@@ -35,6 +35,10 @@ Notable changes to pergula. Newest first.
 
 ### Fixed
 
+- **The machine tab works on Linux.** It said the readings only existed on macOS.
+  They now come from `/proc`, `/sys` and the systemd control groups, without
+  sudo: sessions, apps, services, containers, what was left behind, the 24-hour
+  chart and the stop button. Power is the whole computer's, on battery only.
 - **Pergula installs and deploys on Linux.** `--install`, `--uninstall`,
   `--status`, opening the window and `make deploy` only knew launchd and macOS
   commands. On Linux they now use a systemd user service.

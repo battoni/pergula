@@ -226,16 +226,16 @@ left out when the session's title already names the worktree.
 
 ## Machine
 
-Several agents at once can bring a Mac to its knees, and Activity Monitor only
+Several agents at once can bring a computer to its knees, and the system's own monitor only
 shows forty processes called `node`. The **machine** tab says whose they are:
 one row per Claude session, app and service, with its memory, CPU and power.
 
 ![The machine tab: a session running end-to-end tests at the top with a stop button on each process, a server left behind by another session waiting for the second click, and the last 24 hours of memory](docs/machine.png)
 
-**Finding what is slowing the Mac down**
+**Finding what is slowing the computer down**
 
 1. Look at the line at the bottom of the sidebar, `cpu · ram · swap`. It is there
-   on every tab, and changes colour when macOS reports memory pressure. A click
+   on every tab, and changes colour when memory is under pressure. A click
    opens the machine tab.
 2. Sort by **memory**, **cpu** or **power**. `2.7 cores · 270%` means the row keeps
    almost three cores busy.
@@ -267,7 +267,7 @@ appear, which gives it no chance to save anything.
 | --- | --- |
 | session | a Claude session and everything it started, however deep: tests, dev servers, headless browsers |
 | app | an application and its helpers |
-| service | what launchd keeps running, and the usual databases and web servers |
+| service | what launchd or systemd keeps running, containers, and the usual databases and web servers |
 | left behind | what kept running after the session that started it ended |
 | system | everything else |
 
@@ -287,6 +287,24 @@ session titles and process names. Small idle rows are folded at the end.
   memory without the compressed part.
 - pergula knows a process was left behind only if it saw it under its session.
   What was orphaned before pergula started is listed as a service or the system.
+
+**On Linux**
+
+The tab is the same, read from `/proc` and `/sys`, with these differences:
+
+- Power is shown for the whole computer, and only while it runs on battery. No
+  process shows its own: Linux keeps those counters for root.
+- A row's memory is what its processes hold alone, in memory or in swap. What
+  they share with each other is in no row.
+- Memory pressure is pergula's reading of two things: how much is still
+  available, and how long processes have been waiting for memory.
+- An app is what the applications menu starts. Flatpak apps and AppImages are
+  not recognised yet, and show under the system.
+- Containers are one row, `docker` or `podman`. Services you installed, and the
+  usual databases and web servers, have a row each; the ones the system came
+  with are under the system.
+- A systemd service has no stop button, because many restart themselves. Use
+  `systemctl`.
 
 It reads every 30 seconds, about half a percent of one core on an M1, and every 3
 seconds while the tab is open and not paused. The history is one point a minute
@@ -386,7 +404,8 @@ caffeinate deadline, the usage summary and a day of machine readings, all plain
 files under `~/.claude/`, all readable, editable and deletable without this program. To see which
 repository a project folder belongs to it runs `git rev-parse`, which reads. The
 machine tab asks macOS, through the kernel and `ps`, `vm_stat`, `ioreg` and
-`launchctl list`, which read too. Of a
+`launchctl list`, which read too; on Linux it reads `/proc`, `/sys` and the
+applications menu. Of a
 command line it keeps the program, the script it runs and the port, never the
 other arguments, which can hold a password.
 
@@ -413,8 +432,7 @@ macOS or Linux with systemd, Python 3, and Claude Code writing transcripts to `~
 The launch agent runs under `/usr/bin/python3` rather than whatever pyenv happens
 to be shimming, so it survives a version switch it knows nothing about. Its log
 is at `~/Library/Logs/pergula.log`. On Linux it is a systemd user service, with its
-log in `journalctl --user -u pergula.service`. The machine tab has readings on macOS
-only.
+log in `journalctl --user -u pergula.service`.
 
 ## Licence
 

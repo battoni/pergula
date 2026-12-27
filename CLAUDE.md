@@ -101,8 +101,15 @@ a shell. That parent is the whole test, so keep it if you change the walk.
 **The machine tab reads private kernel fields.** `ProcessUsage` mirrors `struct
 rusage_info_v6`; the kernel writes all of it, so a field dropped from the list is
 memory overwritten, not a missing figure. Any reading may be None and the page
-leaves it out. Off macOS `KERNEL` is None, which is how CI runs. `core_ticks`
+leaves it out. Off macOS `KERNEL` is None; `measurable` is what says there are readings. `core_ticks`
 must hand its page back with `vm_deallocate`, or the agent grows all day.
+
+**On Linux the same readings come from `/proc`**, in the section after it, and
+`on_linux` picks at the top of each one. Two things carry the stop button's
+safety there: `start` is 0 for another user's process, and `linux_services`
+lists every supervised pid, with an empty name when it is the system's own, so
+`can_stop` refuses it even when no row is named after it. CI runs on Linux and
+reads the real `/proc`; the tests in `MachineOnLinux` use a made-up one.
 
 Who owns a process is `owner_of`, and the start time next to each remembered pid
 is what tells a survivor from a stranger that got the same number. `make serve`
