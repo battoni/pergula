@@ -33,6 +33,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -319,6 +320,19 @@ _MACHINE = {"table": {}, "at": 0.0, "seen": {}, "services": {}, "brew": {}, "who
 _MACHINE_LOCK = threading.Lock()
 LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
 BREW_LABEL = re.compile(r"homebrew\.mxcl\.[A-Za-z0-9][A-Za-z0-9@._+-]*")
+# The same readings on Linux.
+PROC = Path("/proc")
+POWER_SUPPLIES = Path("/sys/class/power_supply")
+CORE_TYPES = Path("/sys/devices")
+CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+DESKTOP_FOLDERS = (Path("/usr/share/applications"), Path("/usr/local/share/applications"),
+                   Path("/var/lib/snapd/desktop/applications"), Path.home() / ".local/share/applications")
+PROGRAM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+SHARED_FOLDERS = re.compile(r"(?:bin|sbin|games|lib|lib32|lib64|libexec|[\w]+-linux-gnu\w*)")
+UNIT_FOLDERS = (Path("/etc/systemd/system"), Path.home() / ".config/systemd/user",
+                Path.home() / ".local/share/systemd/user")
+KNOWN_UNITS = re.compile(r"(?:docker|containerd|podman|mysqld?|mariadb|postgresql|redis|valkey|nginx|apache2|httpd"
+                         r"|caddy|mongod|memcached|rabbitmq|php[\d.]*-fpm)(?:[-@].*)?")
 STOP_PATIENCE = 5
 STOP_LIMIT = 512
 SWITCH_PATIENCE = 20
@@ -2458,7 +2472,8 @@ def work_index() -> dict:
 
 # THE MACHINE
 
-# What is using this Mac, by Claude session, app and service. The figures come
+# What is using this computer, by Claude session, app and service. On Linux the
+# readings are in the section after this one. On a Mac the figures come
 # from the kernel, without sudo: a process of another user (root, mostly) only
 # gives CPU and resident memory, through `ps`, and never its power. None of the
 # private fields is a promise from Apple, so each reading may come back None and
@@ -2526,6 +2541,10 @@ def open_kernel():
 KERNEL = open_kernel()
 
 
+def measurable() -> bool:
+    return KERNEL is not None or on_linux()
+
+
 def output_of(*command: str) -> str:
     try:
         return subprocess.run(command, capture_output=True, text=True, errors="replace",
@@ -2544,6 +2563,10 @@ def sysctl_into(name: str, target) -> bool:
 
 def process_usage(pid: int) -> dict | None:
     """What one process has used since it started, or None when it is not ours."""
+    if on_linux():
+        row = linux_process(pid)
+        return row if row and row["start"] else None
+
     if KERNEL is None:
         return None
 
@@ -2563,6 +2586,9 @@ def process_usage(pid: int) -> dict | None:
 
 def core_ticks() -> list[tuple[int, int]]:
     """Per core, the ticks spent busy and the ticks in all, since boot."""
+    if on_linux():
+        return linux_ticks(read_text(PROC / "stat"))
+
     if KERNEL is None:
         return []
 
@@ -2629,6 +2655,24 @@ def whole_watts() -> float | None:
     return watts if 0 < watts < 500 else None
 
 
+def memory_reading() -> dict:
+    if on_linux():
+        return linux_memory(read_text(PROC / "meminfo"), read_text(PROC / "pressure" / "memory"))
+
+    swap, size, pressure = SwapUsage(), ctypes.c_uint64(), ctypes.c_int()
+    swap_read = sysctl_into("vm.swapusage", swap)
+    sysctl_into("hw.memsize", size)
+    sysctl_into("kern.memorystatus_vm_pressure_level", pressure)
+    return {
+        "memory": memory_used(output_of("vm_stat")) if KERNEL else 0,
+        "memorySize": size.value,
+        "swap": swap.used if swap_read else None,
+        "swapSize": swap.total,
+        # 1 normal, 2 warning, 4 critical
+        "pressure": pressure.value,
+    }
+
+
 def machine_totals() -> dict:
     """The figures of the sidebar line. Cheap enough to be asked for every few
     seconds; two pages asking together share one answer."""
@@ -2645,21 +2689,13 @@ def machine_totals() -> dict:
             _TOTALS["ticks"], ticks = ticks, core_ticks()
             loads = core_loads(_TOTALS["ticks"], ticks)
 
-        swap, size, pressure = SwapUsage(), ctypes.c_uint64(), ctypes.c_int()
-        swap_read = sysctl_into("vm.swapusage", swap)
-        sysctl_into("hw.memsize", size)
-        sysctl_into("kern.memorystatus_vm_pressure_level", pressure)
+        memory = memory_reading()
         _TOTALS["ticks"], _TOTALS["at"] = ticks, now
         _TOTALS["answer"] = {
-            "supported": KERNEL is not None,
+            "supported": measurable(),
             "cores": [round(load) for load in loads],
             "cpu": round(sum(loads) / len(loads), 1) if loads else None,
-            "memory": memory_used(output_of("vm_stat")) if KERNEL else 0,
-            "memorySize": size.value,
-            "swap": swap.used if swap_read else None,
-            "swapSize": swap.total,
-            # 1 normal, 2 warning, 4 critical
-            "pressure": pressure.value,
+            **memory,
         }
         return _TOTALS["answer"]
 
@@ -2676,6 +2712,9 @@ def clock_seconds(text: str) -> float:
 
 def machine_table() -> dict:
     """Every process, with what the kernel or `ps` says it has used so far."""
+    if on_linux():
+        return linux_table()
+
     table = {}
     for line in output_of("ps", "-A", "-o", "pid=,ppid=,rss=,time=,etime=,command=").splitlines():
         parts = line.split(None, 5)
@@ -2695,6 +2734,275 @@ def machine_table() -> dict:
         table[pid] = row
 
     return table
+
+
+# THE MACHINE, ON LINUX
+
+# The same readings out of /proc and /sys, without sudo and without a process to
+# ask. Everybody's CPU and memory can be read. `start` stays 0 for a process of
+# another user, as on the Mac, because that is what keeps the stop button off it.
+# No process has a power figure: the counters behind one are root's alone.
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def linux_pids() -> list[int]:
+    return [int(name) for name in os.listdir(PROC) if name.isdigit()]
+
+
+def linux_ticks(listing: str) -> list[tuple[int, int]]:
+    """user nice system idle iowait irq softirq steal. A guest's time is already
+    inside user, and waiting for a disk is not being busy."""
+    readings = []
+    for line in listing.splitlines():
+        if re.match(r"cpu\d+ ", line):
+            fields = [int(field) for field in line.split()[1:9]]
+            readings.append((sum(fields) - sum(fields[3:5]), sum(fields)))
+
+    return readings
+
+
+def linux_pressure(available: float, stalls: str) -> int:
+    """macOS' own scale: 1 normal, 2 warning, 4 critical. By how much is left,
+    and by the share of the last ten seconds spent waiting for memory, which a
+    kernel older than 4.20 does not count."""
+    waits = {kind: float(share) for kind, share in re.findall(r"^(some|full) avg10=([\d.]+)", stalls, re.MULTILINE)}
+    critical = available < 0.05 or waits.get("full", 0) >= 20
+    if critical:
+        return 4
+
+    tight = available < 0.1 or waits.get("some", 0) >= 10
+    return 2 if tight else 1
+
+
+def linux_memory(listing: str, stalls: str) -> dict:
+    """Used is what is not available, as `free` counts it: the file cache is
+    left out, because the kernel gives it back the moment something asks."""
+    sizes = {name: int(size) * 1024 for name, size in re.findall(r"^(\w+):\s+(\d+) kB$", listing, re.MULTILINE)}
+    whole = sizes.get("MemTotal", 0)
+    available = sizes.get("MemAvailable", sizes.get("MemFree", 0))
+    swap = sizes.get("SwapTotal")
+    return {
+        "memory": whole - available,
+        "memorySize": whole,
+        "swap": None if swap is None else swap - sizes.get("SwapFree", 0),
+        "swapSize": swap or 0,
+        "pressure": linux_pressure(available / whole, stalls) if whole else 1,
+    }
+
+
+def linux_kinds() -> list[str]:
+    """`P` or `E` per core, on an Intel chip with both. Empty on any other."""
+    kinds = {}
+    for name, kind in (("cpu_core", "P"), ("cpu_atom", "E")):
+        for first, last in re.findall(r"(\d+)(?:-(\d+))?", read_text(CORE_TYPES / name / "cpus")):
+            kinds.update({core: kind for core in range(int(first), int(last or first) + 1)})
+
+    online = [int(core) for core in re.findall(r"^cpu(\d+) ", read_text(PROC / "stat"), re.MULTILINE)]
+    return [kinds.get(core, "") for core in online] if kinds else []
+
+
+def battery_watts() -> float | None:
+    """What the whole computer draws, known only while the battery feeds it. The
+    battery of a mouse or a headset says its scope is a device."""
+    total = 0.0
+    for supply in POWER_SUPPLIES.glob("*"):
+        reading = {name: read_text(supply / name).strip()
+                   for name in ("type", "scope", "status", "power_now", "current_now", "voltage_now")}
+        feeding = (reading["type"] == "Battery" and reading["scope"] != "Device"
+                   and reading["status"] == "Discharging")
+        if not feeding:
+            continue
+
+        try:
+            direct = reading["power_now"]
+            product = 0 if direct else int(reading["current_now"]) * int(reading["voltage_now"]) / 1e6
+            total += abs(int(direct) if direct else product) / 1e6
+        except ValueError:
+            continue
+
+    return total if 0 < total < 500 else None
+
+
+def desktop_entry(path: Path) -> dict:
+    """The main section of a .desktop file; the ones after it are its actions."""
+    main = read_text(path).partition("[Desktop Entry]")[2].partition("\n[")[0]
+    return dict(re.findall(r"^(\w+)[ \t]*=[ \t]*(.*)$", main, re.MULTILINE))
+
+
+def desktop_target(entry: dict) -> str:
+    """The program an application runs, or its folder with a slash at the end
+    when the folder is the application's own. Empty when it is no app with a
+    window, or when what it runs is an interpreter or another app's window."""
+    hidden = "true" in (entry.get("NoDisplay"), entry.get("Terminal"), entry.get("Hidden"))
+    if hidden:
+        return ""
+
+    try:
+        words = shlex.split(entry.get("Exec", ""))
+    except ValueError:
+        return ""
+
+    while words and (words[0] == "env" or "=" in words[0]):
+        words.pop(0)
+
+    borrowed = any(word.startswith(("--app=", "--app-id=")) for word in words)
+    if borrowed or not words:
+        return ""
+
+    snap = re.match(r"/snap/bin/([\w-]+)", words[0])
+    if snap:
+        return f"/snap/{snap.group(1)}/"
+
+    found = shutil.which(words[0], path=PROGRAM_PATH)
+    program = Path(os.path.realpath(found)) if found else None
+    generic = program is None or re.match(INTERPRETERS + r"|(java|flatpak|snap|gapplication|dash)$", program.name)
+    if generic:
+        return ""
+
+    folder = program.parent
+    packaged = folder.parts[1:2] in (("opt",), ("usr",)) and len(folder.parts) > 2
+    own = packaged and not SHARED_FOLDERS.fullmatch(folder.name)
+    return f"{folder}/" if own else str(program)
+
+
+@functools.lru_cache(maxsize=1)
+def desktop_targets(_stamp: tuple) -> dict:
+    """target -> application name. LibreOffice has six entries on one folder, and
+    the shortest name is the one that covers them all."""
+    targets = {}
+    for folder in DESKTOP_FOLDERS:
+        entries = [desktop_entry(path) for path in folder.glob("*.desktop")]
+        for entry in sorted(entries, key=lambda entry: (len(entry.get("Name", "")), entry.get("Name", ""))):
+            target = desktop_target(entry)
+            named = target and entry.get("Name")
+            if not named:
+                continue
+
+            targets.setdefault(target, entry["Name"])
+            # GNOME's terminal is a server the menu entry only wakes up.
+            if target == "/usr/bin/gnome-terminal":
+                targets.setdefault("/usr/libexec/gnome-terminal-server", entry["Name"])
+
+    return targets
+
+
+def desktop_apps() -> dict:
+    return desktop_targets(tuple(modified_at(folder)[0] for folder in DESKTOP_FOLDERS))
+
+
+def desktop_app(apps: dict, program: str, command: str) -> str:
+    """The application a process is the program of, or an empty name."""
+    words = command.split()
+    scripted = len(words) > 1 and re.match(INTERPRETERS, Path(words[0]).name, re.IGNORECASE)
+    for path in (program, words[1] if scripted else ""):
+        if not path.startswith("/"):
+            continue
+
+        if path in apps:
+            return apps[path]
+
+        for folder in Path(path).parents:
+            if f"{folder}/" in apps:
+                return apps[f"{folder}/"]
+
+    return ""
+
+
+def linux_process(pid: int) -> dict | None:
+    """One process as /proc has it, or None when it ended meanwhile."""
+    folder = PROC / str(pid)
+    try:
+        stat = (folder / "stat").read_text(encoding="utf-8", errors="replace")
+        status = (folder / "status").read_text(encoding="utf-8", errors="replace")
+        command = (folder / "cmdline").read_text(encoding="utf-8", errors="replace")
+        ours = folder.stat().st_uid == os.getuid()
+    except OSError:
+        return None
+
+    # The name sits in brackets and may hold spaces and brackets of its own.
+    name = stat[stat.index("(") + 1:stat.rindex(")")]
+    fields = stat[stat.rindex(")") + 2:].split()
+    ppid, started = int(fields[1]), int(fields[19])
+
+    # What it holds alone, in memory and in swap. Shared pages would be counted
+    # again for each of a browser's processes.
+    sizes = {key: int(size) for key, size in re.findall(r"^(\w+):\s+(\d+) kB$", status, re.MULTILINE)}
+    held = sizes.get("RssAnon", sizes.get("VmRSS", 0)) + sizes.get("VmSwap", 0)
+
+    command = command.replace("\0", " ").strip() or name
+    of_kernel = 2 in (pid, ppid)
+    if of_kernel:
+        command = "kernel"
+
+    program = command.split(" ")[0]
+    if ours:
+        try:
+            program = os.readlink(folder / "exe").replace(" (deleted)", "")
+        except OSError:
+            pass
+
+    # How a sandboxed browser starts its own helpers.
+    if command.startswith("/proc/self/exe"):
+        command = program + command[len("/proc/self/exe"):]
+
+    return {"ppid": ppid, "command": command, "program": program, "cpu": (int(fields[11]) + int(fields[12])) / CLOCK_TICKS,
+            "memory": held * 1024, "fast": None, "joules": None, "start": started if ours else 0,
+            "born": started / CLOCK_TICKS}
+
+
+def linux_table() -> dict:
+    uptime = float((read_text(PROC / "uptime").split() or ["0"])[0])
+    apps = desktop_apps()
+    table = {}
+    for pid in linux_pids():
+        row = linux_process(pid)
+        if row is None:
+            continue
+
+        row["age"] = max(0, int(uptime - row["born"]))
+        row["app"] = desktop_app(apps, row["program"], row["command"])
+        table[pid] = row
+
+    return table
+
+
+def service_of(cgroups: str) -> str | None:
+    """The systemd service or container a process belongs to. Empty when it is
+    one the system came with, None when nothing supervises the process: an app,
+    or whatever was started by hand."""
+    paths = dict(re.findall(r"^\d+:([^:]*):(.*)$", cgroups, re.MULTILINE))
+    path = paths.get("name=systemd") or paths.get("", "")
+    container = re.search(r"/(docker|libpod)[/-][0-9a-f]{12,}", path)
+    if container:
+        return {"docker": "docker", "libpod": "podman"}[container.group(1)]
+
+    units = [part for part in path.split("/") if part.endswith((".service", ".scope", ".slice"))]
+    unit = units[-1] if units else ""
+    # KDE starts its apps as services too, and user@ is the login itself.
+    supervised = unit.endswith(".service") and not unit.startswith(("app-", "user@"))
+    if not supervised:
+        return None
+
+    template = re.sub(r"@.*", "@.service", unit)
+    installed = any((folder / name).is_file() and not (folder / name).is_symlink()
+                    for folder in UNIT_FOLDERS for name in (unit, template))
+    name = re.sub(r"\\x([0-9a-f]{2})", lambda code: chr(int(code.group(1), 16)), unit[:-len(".service")])
+    return name if installed or KNOWN_UNITS.fullmatch(name) else ""
+
+
+def linux_services() -> dict:
+    """pid -> service, of every process systemd or a container engine looks after."""
+    found = {pid: service_of(read_text(PROC / str(pid) / "cgroup")) for pid in linux_pids()}
+    return {pid: name for pid, name in found.items() if name is not None}
+
+
+# WHOSE IT IS
 
 
 @functools.lru_cache(maxsize=4096)
@@ -2761,6 +3069,17 @@ def brew_services(jobs: dict) -> dict:
     return found
 
 
+def running_services() -> dict:
+    return linux_services() if on_linux() else service_names(launchd_jobs())
+
+
+def app_of(row: dict) -> str:
+    """The application a process is the program of: a bundle by its path on a
+    Mac, what the applications menu says on Linux."""
+    bundle = APP_COMMAND.match(row["command"])
+    return bundle.group(1) if bundle else row.get("app", "")
+
+
 def ancestry(table: dict, pid: int) -> list[int]:
     """The process and everything above it, short of launchd."""
     line = []
@@ -2790,12 +3109,13 @@ def owner_of(table: dict, pid: int, sessions: dict, services: dict, seen: dict) 
             return ("session" if alive else "left"), known["session"]
 
     for step in reversed(line):
-        app = APP_COMMAND.match(table[step]["command"])
+        app = app_of(table[step])
         if app:
-            return "app", app.group(1)
+            return "app", app
 
     for step in line:
-        if step in services:
+        # An unnamed one is part of the system: Linux names only the others.
+        if services.get(step):
             return "service", services[step]
 
     for step in reversed(line):
@@ -2893,21 +3213,21 @@ def can_stop(table: dict, pid: int, kind: str, guarded: set[int], services: dict
     """What the stop button may end: what a session started, what it left
     behind, and a database or web server nobody supervises. Never a session,
     an app, the system, another user's process or this program. A launchd job
-    is out too: it would come back, and has its own switch."""
+    or a systemd service is out too: it would come back."""
     row = table.get(pid)
     readable = row is not None and bool(row["start"])
     if not readable or pid in guarded:
         return False
 
     # A session can open an app; the app is still the person's.
-    if APP_COMMAND.match(row["command"]):
+    if app_of(row):
         return False
 
     if kind in ("session", "left"):
         return True
 
     # A worker whose master belongs to root is replaced the moment it ends. No
-    # services at all means launchctl did not answer, not that none exist.
+    # services at all means launchctl or systemd did not answer, not that none exist.
     line = ancestry(table, pid)
     whole_line_ours = all(table[step]["start"] for step in line)
     supervised = not services or any(step in services for step in line)
@@ -2999,7 +3319,7 @@ def stop_processes(targets: list, force: bool) -> dict | None:
         return None
 
     sessions = claude_sessions(live_sessions(), table)
-    services = service_names(launchd_jobs())
+    services = running_services()
     guarded = guarded_pids(table, sessions)
     with _MACHINE_LOCK:
         seen = dict(_MACHINE["seen"])
@@ -3121,6 +3441,12 @@ def slow_readings(now: float) -> None:
         return
 
     _MACHINE["slowAt"] = now
+    if on_linux():
+        _MACHINE["services"] = linux_services()
+        _MACHINE["whole"] = battery_watts()
+        _MACHINE["kinds"] = linux_kinds()
+        return
+
     jobs = launchd_jobs()
     _MACHINE["services"] = service_names(jobs)
     _MACHINE["brew"] = brew_services(jobs)
@@ -3239,7 +3565,7 @@ def machine_answer() -> dict:
         _MACHINE_WAKE.set()
 
     with _MACHINE_LOCK:
-        return {"supported": KERNEL is not None, "ready": _MACHINE["answer"] is not None,
+        return {"supported": measurable(), "linux": on_linux(), "ready": _MACHINE["answer"] is not None,
                 **(_MACHINE["answer"] or {})}
 
 
@@ -4377,6 +4703,10 @@ PAGE = r"""<!doctype html>
   .mline .act .still { color: var(--state-needs-you); }
   .mservice { padding: 6px 0 2px; font-size: 12px; color: var(--muted); }
   #machine .mservice .note { flex: 1; min-width: 0; white-space: normal; }
+  @media (min-width: 861px) {
+    .unpowered .mrow { grid-template-columns: minmax(0, 1fr) 72px 138px; }
+    .unpowered .mline { grid-template-columns: minmax(0, 1fr) 92px 72px 56px 150px; }
+  }
   .mstop {
     padding: 2px 10px; background: none; border: 1px solid var(--line); border-radius: 7px;
     color: var(--body); font: inherit; font-size: 11.5px; cursor: pointer;
@@ -4842,7 +5172,10 @@ const STRINGS = {
     serviceStarted: '{name} iniciado', serviceStopped: '{name} parado até o próximo login',
     machinePause: 'pausar', machineResume: 'retomar', machineFrozen: 'pausado · leitura das {t}',
     machinePauseHint: 'congelar esta leitura', machineResumeHint: 'voltar a medir',
-    machineUnsupported: 'as medições só existem no macOS', gaugeHint: 'memória com {p} · abrir a máquina',
+    machineUnsupported: 'as medições só existem no macOS e no Linux',
+    linuxWhole: 'computador inteiro', linuxWatts: 'computador inteiro, na bateria',
+    linuxSum: 'a memória é a que cada processo ocupa sozinho, com a que foi para o swap; a compartilhada fica fora das linhas',
+    gaugeHint: 'memória com {p} · abrir a máquina',
     tabWork: 'trabalho',
     filterWork: 'filtrar trabalho…', filterWorkLabel: 'filtrar trabalho',
     workActiveTitle: 'com uma sessão aberta num terminal',
@@ -4983,7 +5316,10 @@ const STRINGS = {
     serviceStarted: '{name} started', serviceStopped: '{name} stopped until the next login',
     machinePause: 'pause', machineResume: 'resume', machineFrozen: 'paused · reading from {t}',
     machinePauseHint: 'hold this reading', machineResumeHint: 'go back to live readings',
-    machineUnsupported: 'the readings only exist on macOS', gaugeHint: 'memory {p} · open the machine tab',
+    machineUnsupported: 'the readings only exist on macOS and Linux',
+    linuxWhole: 'whole computer', linuxWatts: 'whole computer, on battery',
+    linuxSum: 'memory is what each process holds alone, swapped out or not; what they share is in no row',
+    gaugeHint: 'memory {p} · open the machine tab',
     tabWork: 'work',
     filterWork: 'filter work…', filterWorkLabel: 'filter work',
     workActiveTitle: 'with a session open in a terminal',
@@ -7277,6 +7613,17 @@ const machineStops = new Map();
 let machineTotals = null;
 const machineOpen = new Set();
 
+// Linux tells no process's power, and the whole computer's only on battery. A
+// column that could never be filled is left out.
+function machineColumns() {
+  return MACHINE_COLUMNS.filter((column) => column !== 'watts' || !machineData.linux);
+}
+
+function machineMetrics() {
+  const powered = !machineData.linux || machinePoints.some((point) => point.watts !== null);
+  return MACHINE_METRICS.filter((metric) => metric !== 'watts' || powered);
+}
+
 function machineKindLabel(kind) {
   const labels = {
     '': t('all'), session: t('tabSessions'), app: t('machineApps'), service: t('machineServices'),
@@ -7494,9 +7841,16 @@ function drawMachineTiles() {
 
   const swapRead = data.swap !== null;
   const swap = machineTile(t('machineSwap'), swapRead ? of(data.swap, data.swapSize) : t('machineUnread'),
-                           t('machineWhole'));
+                           t(data.linux ? 'linuxWhole' : 'machineWhole'));
 
   const whole = data.watts !== null;
+  machineBoxes.tiles.classList.toggle('three', data.linux && !whole);
+  if (data.linux) {
+    const battery = whole ? [machineTile(t('machinePower'), wattsLabel(data.watts), t('linuxWatts'))] : [];
+    machineBoxes.tiles.replaceChildren(cpu, memory, swap, ...battery);
+    return;
+  }
+
   const power = machineTile(t('machinePower'), wattsLabel(whole ? data.watts : data.measuredWatts),
                             whole ? t('machineMeasured', { w: wattsLabel(data.measuredWatts) }) : t('machineOwn'));
   machineBoxes.tiles.replaceChildren(cpu, memory, swap, power);
@@ -7645,7 +7999,7 @@ function drawMachineChart() {
 }
 
 function drawMachineMetrics() {
-  const buttons = MACHINE_METRICS.map((metric) => machineButton(
+  const buttons = machineMetrics().map((metric) => machineButton(
     machineMetricLabel(metric), metric === machineMetric, () => {
       machineMetric = metric;
       drawMachineMetrics();
@@ -7833,8 +8187,9 @@ function machineLines(group) {
     const name = codeSpan(line.label + (many ? ' ×' + line.pids.length : ''));
     name.title = 'pid ' + line.pids.join(', ');
     row.append(name, textSpan('num', t('workAgo', { t: ageLabel(line.age) })),
-               textSpan('num', weight(line.memory)), textSpan('num', percent(line.cpu)),
-               textSpan('num', wattsLabel(line.watts)), lineAction(line));
+               textSpan('num', weight(line.memory)), textSpan('num', percent(line.cpu)));
+    if (!machineData.linux) row.append(textSpan('num', wattsLabel(line.watts)));
+    row.append(lineAction(line));
     box.appendChild(row);
   }
   if (group.service) box.appendChild(serviceAction(group));
@@ -7875,7 +8230,8 @@ function machineRow(group, share) {
   const fast = group.fast !== null && group.cpu >= 10;
   const cpu = textSpan('num', coresLabel(group.cpu));
   if (fast) cpu.title = t('machineFastShare', { p: percent(Math.min(100, 100 * group.fast / group.cpu)) });
-  button.append(about, textSpan('num', weight(group.memory)), cpu, textSpan('num', wattsLabel(group.watts)));
+  button.append(about, textSpan('num', weight(group.memory)), cpu);
+  if (!machineData.linux) button.append(textSpan('num', wattsLabel(group.watts)));
   button.addEventListener('click', () => {
     const closing = machineOpen.has(group.key);
     if (closing) machineOpen.delete(group.key);
@@ -7893,7 +8249,7 @@ function drawMachineRows(acted) {
   const selecting = !selection.isCollapsed && machineBoxes.rows.contains(selection.anchorNode);
   if (selecting && !acted) return;
 
-  swapButtons(machineBoxes.sorts, MACHINE_COLUMNS.map((column) => machineButton(
+  swapButtons(machineBoxes.sorts, machineColumns().map((column) => machineButton(
     machineMetricLabel(column), column === machineSort, () => {
       machineSort = column;
       drawMachineRows();
@@ -7921,7 +8277,7 @@ function drawMachineRows(acted) {
   if (!groups.length) rows.appendChild(textSpan('empty', t('nothingFound')));
 
   const loose = machineData.loose > 1 ? '  ·  ' + t('machineLoose', { p: percent(machineData.loose) }) : '';
-  machineBoxes.foot.textContent = t('machineSum') + loose;
+  machineBoxes.foot.textContent = t(machineData.linux ? 'linuxSum' : 'machineSum') + loose;
 }
 
 function buildMachine() {
@@ -7932,7 +8288,7 @@ function buildMachine() {
   };
   machineBoxes = {
     tiles: make('stats'), metrics: make('mpick'), chart: make('mchart'), readout: make('readout'),
-    sorts: make('mpick'), rows: make('card mrows'), foot: make('note'), mark: null,
+    sorts: make('mpick'), rows: make('card mrows' + (machineData.linux ? ' unpowered' : '')), foot: make('note'), mark: null,
   };
   const card = make('card chartbox');
   const chartHead = make('mhead');
@@ -7965,7 +8321,8 @@ function drawMachine(charted) {
   const first = !machineBoxes;
   if (first) buildMachine();
   drawMachineTiles();
-  if (first) drawMachineMetrics();
+  const outdated = first || machineBoxes.metrics.childElementCount !== machineMetrics().length;
+  if (outdated) drawMachineMetrics();
   if (first || charted) drawMachineChart();
   drawMachineRows();
 }
@@ -9307,7 +9664,7 @@ def main() -> None:
     # its progress and the reader never waits on it.
     threading.Thread(target=usage_loop, name="usage", daemon=True).start()
 
-    if KERNEL is not None:
+    if measurable():
         threading.Thread(target=machine_loop, name="machine", daemon=True).start()
 
     started = time.time()

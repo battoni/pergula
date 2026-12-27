@@ -2169,6 +2169,163 @@ class MachineFigures(unittest.TestCase):
             self.assertEqual(pergula.process_label(command), label)
 
 
+class MachineOnLinux(unittest.TestCase):
+    """The same readings out of a made-up /proc, so they are checked on a Mac too."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.menu = self.root / "menu"
+        self.units = self.root / "units"
+        for folder in (self.menu, self.units):
+            folder.mkdir()
+        (self.root / "uptime").write_text("1000.50 4000.00\n")
+        for name, value in (("PROC", self.root), ("CLOCK_TICKS", 100), ("DESKTOP_FOLDERS", (self.menu,)),
+                            ("UNIT_FOLDERS", (self.units,)), ("POWER_SUPPLIES", self.root / "power"),
+                            ("CORE_TYPES", self.root / "devices")):
+            self.patch(pergula, name, value)
+        self.patch(pergula.sys, "platform", "linux")
+        pergula.desktop_targets.cache_clear()
+        self.addCleanup(pergula.desktop_targets.cache_clear)
+
+    def patch(self, target, name, value):
+        patcher = unittest.mock.patch.object(target, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, path, **files):
+        folder = self.root / path
+        folder.mkdir(parents=True)
+        for name, text in files.items():
+            (folder / name).write_text(text)
+
+    def add(self, pid, command, ppid=1, name="x", start=90000, sizes="RssAnon:\t 300 kB\nRssFile:\t 900 kB\nVmSwap:\t 100 kB\n"):
+        stat = f"{pid} ({name}) S {ppid} " + "0 " * 9 + "250 50 " + "0 " * 6 + f"{start} 0 0"
+        self.write(str(pid), stat=stat, status=sizes, cmdline=command.replace(" ", "\0") + "\0")
+
+    def test_a_process_is_read_whatever_its_name(self):
+        self.add(50, "node vite --port 6740", ppid=7, name="a) S 1 (b")
+        row = pergula.machine_table()[50]
+
+        self.assertEqual((row["ppid"], row["command"], row["cpu"], row["start"], row["age"]),
+                         (7, "node vite --port 6740", 3.0, 90000, 100))
+        self.assertEqual(row["memory"], 400 * 1024)
+        self.assertIsNone(row["joules"])
+
+    def test_another_users_process_has_no_start_so_it_cannot_be_stopped(self):
+        self.add(50, "mongod")
+        with unittest.mock.patch.object(pergula.os, "getuid", return_value=os.getuid() + 1):
+            table = pergula.machine_table()
+            self.assertIsNone(pergula.process_usage(50))
+
+        self.assertEqual(table[50]["start"], 0)
+        self.assertFalse(pergula.can_stop(table, 50, "session", set(), {9: "x"}))
+
+    def test_one_that_ended_meanwhile_is_left_out(self):
+        self.write("51")
+
+        self.assertEqual(pergula.machine_table(), {})
+
+    def test_the_threads_of_the_kernel_are_one_line(self):
+        self.add(2, "", ppid=0, name="kthreadd")
+        self.add(60, "", ppid=2, name="kworker/0:1")
+
+        self.assertEqual({row["command"] for row in pergula.machine_table().values()}, {"kernel"})
+
+    def test_waiting_for_a_disk_is_not_being_busy(self):
+        listing = "cpu  1 1 1 1 1 1 1 1 0 0\ncpu0 10 5 5 100 20 1 1 1 7 0\ncpu1 0 0 0 9 0 0 0 0 0 0\nintr 5\n"
+
+        self.assertEqual(pergula.linux_ticks(listing), [(23, 143), (0, 9)])
+
+    def test_memory_leaves_the_file_cache_out(self):
+        listing = "MemTotal: 1000 kB\nMemFree: 10 kB\nMemAvailable: 600 kB\nSwapTotal: 50 kB\nSwapFree: 20 kB\n"
+        reading = pergula.linux_memory(listing, "")
+
+        self.assertEqual((reading["memory"], reading["swap"], reading["pressure"]), (400 * 1024, 30 * 1024, 1))
+        self.assertEqual(pergula.linux_memory("", "")["memory"], 0)
+
+    def test_pressure_by_what_is_left_and_by_the_waiting(self):
+        stalls = "some avg10={} avg60=0.00 avg300=0.00 total=1\nfull avg10={} avg60=0.00 avg300=0.00 total=1\n"
+        for available, some, full, level in ((0.5, 0, 0, 1), (0.08, 0, 0, 2), (0.04, 0, 0, 4),
+                                             (0.5, 12.5, 3, 2), (0.5, 50, 25, 4)):
+            self.assertEqual(pergula.linux_pressure(available, stalls.format(some, full)), level)
+
+    def test_only_a_battery_in_use_says_the_watts(self):
+        self.write("power/BAT0", type="Battery\n", status="Discharging\n", current_now="2000000\n", voltage_now="12000000\n")
+        self.write("power/BAT1", type="Battery\n", status="Discharging\n", power_now="6000000\n")
+        self.write("power/mouse", type="Battery\n", scope="Device\n", status="Discharging\n", power_now="9000000\n")
+        self.write("power/AC", type="Mains\n")
+        self.assertEqual(pergula.battery_watts(), 30)
+
+        for name in ("BAT0", "BAT1"):
+            (self.root / "power" / name / "status").write_text("Full\n")
+        self.assertIsNone(pergula.battery_watts())
+
+    def test_the_kinds_of_core(self):
+        (self.root / "stat").write_text("cpu  1\ncpu0 1\ncpu1 1\ncpu3 1\n")
+        self.assertEqual(pergula.linux_kinds(), [])
+
+        self.write("devices/cpu_core", cpus="0-1\n")
+        self.write("devices/cpu_atom", cpus="2-3\n")
+        self.assertEqual(pergula.linux_kinds(), ["P", "P", "E"])
+
+    def test_what_supervises_a_process(self):
+        (self.units / "worker@.service").write_text("")
+        user = "/user.slice/user-1000.slice/user@1000.service"
+        for path, expected in (
+                (f"{user}/worker@a.service", "worker@a"), ("/system.slice/postgresql@14-main.service", "postgresql@14-main"),
+                (f"{user}/gsd-color.service", ""), (f"{user}/init.scope", None), (user, None),
+                (f"{user}/vte-spawn-1.scope", None), (f"{user}/app-firefox@1.service", None),
+                ("/docker/" + "a" * 64, "docker"), (f"{user}/libpod-{'b' * 64}.scope", "podman"), ("/", None)):
+            self.assertEqual(pergula.service_of(f"0::{path}\n"), expected, path)
+
+        both = "13:devices:/user.slice\n1:name=systemd:/system.slice/docker.service\n0::/other\n"
+        self.assertEqual(pergula.service_of(both), "docker")
+
+    def test_a_supervised_database_is_not_stoppable_even_unnamed(self):
+        self.add(50, "mongod")
+        table = pergula.machine_table()
+
+        for services, allowed in (({50: "", 9: ""}, False), ({9: ""}, True)):
+            kind, _ = pergula.owner_of(table, 50, {}, services, {})
+            self.assertEqual((kind, pergula.can_stop(table, 50, kind, set(), services)), ("service", allowed))
+
+    def entry(self, name, command, **more):
+        lines = [f"{key}={value}" for key, value in {"Name": name, "Exec": command, **more}.items()]
+        text = "\n".join(["[Desktop Entry]", *lines, "[Desktop Action new]", "Name=New", "Exec=other"])
+        (self.menu / f"{len(list(self.menu.iterdir()))}.desktop").write_text(text)
+
+    def test_an_app_is_what_the_menu_starts(self):
+        self.entry("Mail", "/opt/browser/browser --app-id=abc")
+        self.entry("Browser", "/opt/browser/browser %U")
+        self.entry("Code", "env HINT=/x /snap/bin/code %F")
+        self.entry("Editor", "/usr/bin/editor")
+        self.entry("Monitor", "/usr/bin/monitor", Terminal="true")
+        self.entry("Python", "/usr/bin/python3.8")
+        with unittest.mock.patch.object(pergula.shutil, "which", side_effect=lambda word, path: word), \
+                unittest.mock.patch.object(pergula.os.path, "realpath", side_effect=lambda path: path):
+            apps = pergula.desktop_apps()
+
+        self.assertEqual(apps, {"/opt/browser/": "Browser", "/snap/code/": "Code", "/usr/bin/editor": "Editor"})
+        for program, command, name in (
+                ("/opt/browser/helper", "helper", "Browser"), ("/snap/code/12/usr/code", "code", "Code"),
+                ("/usr/bin/node", "node /repo/vite", ""), ("/usr/bin/python3", "/usr/bin/python3 /usr/bin/editor", "Editor"),
+                ("/home/me/.cache/ms-playwright/chrome", "chrome", "")):
+            self.assertEqual(pergula.desktop_app(apps, program, command), name, program)
+
+    def test_an_app_a_session_opened_is_not_stoppable(self):
+        table = {12: process(1, "claude"), 13: {**process(12, "chrome", start=5), "app": "Chrome"}}
+
+        self.assertFalse(pergula.can_stop(table, 13, "session", set(), {9: "x"}))
+        self.assertEqual(pergula.owner_of(table, 13, {}, {}, {}), ("app", "Chrome"))
+
+    def test_nothing_of_the_mac_is_asked(self):
+        with unittest.mock.patch.object(pergula, "output_of", side_effect=AssertionError), \
+                unittest.mock.patch.dict(pergula._MACHINE, {"slowAt": 0.0}):
+            pergula.slow_readings(time.time())
+            pergula.memory_reading()
+            pergula.machine_table()
+
+
 class MachineStop(unittest.TestCase):
     """What may be ended. The page only names a process; the answer is made here."""
 
@@ -2232,7 +2389,7 @@ class MachineStop(unittest.TestCase):
     def stop(self, targets, force=False, same=True):
         with unittest.mock.patch.object(pergula, "machine_table", return_value=self.table), \
                 unittest.mock.patch.object(pergula, "live_sessions", return_value={"abc": {"pid": 12}}), \
-                unittest.mock.patch.object(pergula, "launchd_jobs", return_value={}), \
+                unittest.mock.patch.object(pergula, "running_services", return_value={}), \
                 unittest.mock.patch.object(pergula, "still_there", return_value=False), \
                 unittest.mock.patch.object(pergula, "same_process", return_value=same), \
                 unittest.mock.patch.object(pergula.os, "kill") as kill:
@@ -2262,7 +2419,7 @@ class MachineStop(unittest.TestCase):
 
         self.assertEqual((answer["refused"], calls), ([12, 10, 30], []))
 
-    @unittest.skipUnless(pergula.KERNEL, "macOS only")
+    @unittest.skipUnless(pergula.measurable(), "macOS and Linux only")
     def test_a_zombie_is_gone(self):
         import subprocess
         child = subprocess.Popen(["sleep", "30"])
@@ -2437,7 +2594,7 @@ class MachineTab(unittest.TestCase):
     def test_the_struct_is_as_long_as_the_kernels(self):
         self.assertEqual(pergula.ctypes.sizeof(pergula.ProcessUsage), 16 + 8 * (47 + 9))
 
-    @unittest.skipUnless(pergula.KERNEL, "macOS only")
+    @unittest.skipUnless(pergula.measurable(), "macOS and Linux only")
     def test_this_process_can_be_read(self):
         usage = pergula.process_usage(os.getpid())
 
@@ -2447,6 +2604,7 @@ class MachineTab(unittest.TestCase):
 
     def test_without_a_kernel_the_answers_are_empty_not_errors(self):
         with unittest.mock.patch.object(pergula, "KERNEL", None), \
+                unittest.mock.patch.object(pergula.sys, "platform", "freebsd"), \
                 unittest.mock.patch.dict(pergula._TOTALS, {"answer": None, "ticks": []}):
             self.assertFalse(pergula.machine_totals()["supported"])
             self.assertFalse(pergula.machine_answer()["supported"])
